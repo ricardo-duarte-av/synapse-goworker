@@ -108,7 +108,7 @@ func Sync(d Deps) http.Handler {
 }
 
 func initialSyncV2(r *http.Request, d Deps, verdict clientauth.Verdict, useStateAfter bool,
-	f *filter.Collection) ([]byte, int, *matrixerr.Error) {
+	f *filter.Collection) (_ []byte, _ int, failed *matrixerr.Error) {
 	ctx := store.WithRequestCache(r.Context())
 	ann := server.Annotate(ctx)
 
@@ -116,7 +116,13 @@ func initialSyncV2(r *http.Request, d Deps, verdict clientauth.Verdict, useState
 	if mxErr != nil {
 		return nil, http.StatusBadRequest, mxErr
 	}
-	startLazyMembers(d, f, verdict.UserID, verdict.DeviceID, nil)
+	// An initial sync forgets every member once built (building_response).
+	ctx, lazy := beginLazyMembers(ctx, d, f, verdict.UserID, verdict.DeviceID, nil, now.Room)
+	defer func() {
+		if failed == nil {
+			lazy.Finish()
+		}
+	}()
 
 	// The guarded caches may only answer for a token that replication has
 	// caught up to. Set once per pass, from the token this response will
@@ -214,6 +220,8 @@ func initialSyncV2(r *http.Request, d Deps, verdict clientauth.Verdict, useState
 	if err != nil {
 		return nil, http.StatusInternalServerError, internalError(d, "ignored users", err)
 	}
+	// And those its invite config IGNOREs (MSC4155).
+	rules := inviteRules(ctx, d, verdict.UserID)
 
 	joinedIDs := make([]string, 0, len(rooms))
 	joinedSet := map[string]bool{}
@@ -269,6 +277,11 @@ func initialSyncV2(r *http.Request, d Deps, verdict clientauth.Verdict, useState
 		switch room.Membership {
 		case "invite":
 			if ignored[room.Sender] {
+				continue
+			}
+			if skip, err := rules.Ignores(room.Sender); err != nil {
+				return nil, http.StatusInternalServerError, internalError(d, "invite config", err)
+			} else if skip {
 				continue
 			}
 			invite, err := d.Store.InviteEvent(ctx, room.EventID, room.RoomID, room.RoomVersion)
@@ -700,7 +713,7 @@ func syncRoomEntry(ctx context.Context, d Deps, room store.RoomForUser, userID s
 		return nil, err
 	}
 	// A full-state block has no changed keys (_compute_state_delta_for_full_sync).
-	dedupeLazyMembers(d, f, userID, deviceID, stateIDs, nil, messages, true, now.Room)
+	dedupeLazyMembers(ctx, f, stateIDs, nil, messages, true)
 
 	// The summary is computed BEFORE the state block is loaded, because it can
 	// add to it: a hero whose membership the client has never been sent is
@@ -709,8 +722,8 @@ func syncRoomEntry(ctx context.Context, d Deps, room store.RoomForUser, userID s
 	summary := map[string]any{}
 	var summaryValue any = summary
 	if !archived && wantSummary(f, messages, stateIDs, limited, initial) {
-		computed, err := roomSummary(ctx, d, room.RoomID, userID, deviceID, f, stateIDs,
-			messages, endKey, now.Room)
+		computed, err := roomSummary(ctx, d, room.RoomID, userID, f, stateIDs,
+			messages, endKey)
 		if err != nil {
 			return nil, err
 		}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/ricardo-duarte-av/synapse-goworker/internal/platform/inviterule"
 	"github.com/ricardo-duarte-av/synapse-goworker/internal/sync/clientevent"
 	"github.com/ricardo-duarte-av/synapse-goworker/internal/sync/deviceinbox"
 	"github.com/ricardo-duarte-av/synapse-goworker/internal/sync/pushrules"
@@ -96,6 +97,7 @@ type Deps struct {
 	Replication *replication.Subscriber
 
 	MSC3391Enabled bool
+	MSC4155Enabled bool
 	MSC4308Enabled bool
 	// ProfileUpdatesInSync is include_profile_updates_in_sync: the MSC4262
 	// profiles extension is served.
@@ -175,10 +177,24 @@ func ComputeRoomLists(
 	if err != nil {
 		return nil, err
 	}
+	// So must one whose inviter the invite config IGNOREs (MSC4155) -- but,
+	// as in Synapse's room_lists.py, only when the ignore list is not empty.
 	if len(ignored) > 0 {
+		rules := &inviterule.Lazy{Load: func() (*inviterule.Config, error) {
+			return d.Store.InviteConfig(ctx, userID, d.MSC4155Enabled)
+		}}
 		for _, roomID := range overlay.keys() {
 			r, _ := overlay.get(roomID)
-			if r.Membership == "invite" && r.Sender != "" && ignored[r.Sender] {
+			if r.Membership != "invite" || r.Sender == "" {
+				continue
+			}
+			drop := ignored[r.Sender]
+			if !drop {
+				if drop, err = rules.Ignores(r.Sender); err != nil {
+					return nil, err
+				}
+			}
+			if drop {
 				overlay.pop(roomID)
 			}
 		}

@@ -80,14 +80,13 @@ func keepOnlyMembers(state map[store.StateKey]string, members map[string]bool) m
 }
 
 // dedupeLazyMembers removes members the client has already been sent, and
-// records the ones it is about to be sent at at, the response's next_batch
-// room position.
+// stages the ones it is about to be sent, on the pass's handle
+// (lazyMembersFor).
 //
 // Synapse's block at the end of compute_state_delta, and the reason a
 // lazy-loading incremental sync is not reproducible from the database alone:
-// the answer depends on what this process happened to send earlier. The
-// cache is trimmed at the start of each request (startLazyMembers), and an
-// initial sync empties it, which is what makes that case deterministic.
+// the answer depends on what this process happened to send earlier. What a
+// response may trust, and what it records, is lazyload.SentMembers' rules.
 //
 // With `include_redundant_members` the whole step is skipped, cache population
 // included. That is Synapse's behaviour and not an oversight to tidy up: a
@@ -102,14 +101,14 @@ func keepOnlyMembers(state map[store.StateKey]string, members map[string]bool) m
 // in changed -- its state changed since the client's last sync -- is sent
 // even if the cache says it was sent already: the client may be retrying a
 // sync whose answer it never received (#20289).
-func dedupeLazyMembers(d Deps, f *filter.Collection, verdictUserID, deviceID string,
+func dedupeLazyMembers(ctx context.Context, f *filter.Collection,
 	stateIDs map[store.StateKey]string, changed map[store.StateKey]bool,
-	messages []store.TimelineEvent, fullState bool, at streamtoken.RoomKey) {
+	messages []store.TimelineEvent, fullState bool) {
 
 	if !f.LazyLoadMembers() || f.IncludeRedundantMembers() {
 		return
 	}
-	cache := d.LazyLoad.For(lazyload.Key{UserID: verdictUserID, DeviceID: deviceID})
+	cache := lazyMembersFor(ctx)
 	if !fullState {
 		for k, id := range stateIDs {
 			if k.Type == memberType && !changed[k] && cache.WasSent(k.StateKey, id) {
@@ -119,27 +118,42 @@ func dedupeLazyMembers(d Deps, f *filter.Collection, verdictUserID, deviceID str
 	}
 	for k, id := range stateIDs {
 		if k.Type == memberType {
-			cache.MarkSent(k.StateKey, id, at)
+			cache.MarkSent(k.StateKey, id)
 		}
 	}
 	// The timeline's own member events count as sent: the client will see them
 	// there, so repeating them in a later state block would be waste.
 	for _, ev := range messages {
 		if ev.IsState && ev.Type == memberType {
-			cache.MarkSent(ev.StateKey, ev.EventID, at)
+			cache.MarkSent(ev.StateKey, ev.EventID)
 		}
 	}
 }
 
-// startLazyMembers is start_request, at the start of each pass of a
-// lazy-loading sync (Synapse calls it from _generate_sync_entry_for_rooms):
-// the members recorded after since were in responses the client never
-// processed, and an initial sync (since nil) forgets everything.
-func startLazyMembers(d Deps, f *filter.Collection, userID, deviceID string, since *streamtoken.RoomKey) {
+// beginLazyMembers is building_response's start, for each pass of a
+// lazy-loading sync (each run of generate_sync_result, as Synapse wraps
+// it): the pass's handle on the device's cache, in the returned context.
+// since is nil for an initial sync; nextBatch is the response's room
+// position. The caller calls Finish on the handle once the pass has built
+// its response, and not when it failed (the client syncs from since again).
+// Nil without lazy-loading.
+func beginLazyMembers(ctx context.Context, d Deps, f *filter.Collection, userID, deviceID string,
+	since *streamtoken.RoomKey, nextBatch streamtoken.RoomKey) (context.Context, *lazyload.Response) {
+
 	if !f.LazyLoadMembers() {
-		return
+		return ctx, nil
 	}
-	d.LazyLoad.For(lazyload.Key{UserID: userID, DeviceID: deviceID}).StartRequest(since)
+	h := d.LazyLoad.For(lazyload.Key{UserID: userID, DeviceID: deviceID}).Begin(since, nextBatch)
+	return context.WithValue(ctx, lazyMembersKey{}, h), h
+}
+
+type lazyMembersKey struct{}
+
+// lazyMembersFor is the pass's handle; nil (which trusts and records
+// nothing) outside a lazy-loading pass.
+func lazyMembersFor(ctx context.Context) *lazyload.Response {
+	h, _ := ctx.Value(lazyMembersKey{}).(*lazyload.Response)
+	return h
 }
 
 // roomSummary builds the `summary` block: member counts, and the heroes a
@@ -151,9 +165,9 @@ func startLazyMembers(d Deps, f *filter.Collection, userID, deviceID string, sin
 // The last argument is the state block, which this may ADD TO: a hero whose
 // membership the client has not been sent is useless, since the client would
 // have a user ID to display and no profile to display it with.
-func roomSummary(ctx context.Context, d Deps, roomID, userID, deviceID string,
+func roomSummary(ctx context.Context, d Deps, roomID, userID string,
 	f *filter.Collection, stateIDs map[store.StateKey]string,
-	messages []store.TimelineEvent, endKey, at streamtoken.RoomKey) (map[string]any, error) {
+	messages []store.TimelineEvent, endKey streamtoken.RoomKey) (map[string]any, error) {
 
 	// Synapse asks for the last event in the room up to the sync point and
 	// gives up if there is none, so a room with no visible history has no
@@ -213,14 +227,14 @@ func roomSummary(ctx context.Context, d Deps, roomID, userID, deviceID string,
 		}
 	}
 
-	cache := d.LazyLoad.For(lazyload.Key{UserID: userID, DeviceID: deviceID})
+	cache := lazyMembersFor(ctx)
 	for _, hero := range heroes {
 		id := memberIDs[hero]
 		if id == "" || existing[hero] || cache.WasSent(hero, id) {
 			continue
 		}
 		stateIDs[store.StateKey{Type: memberType, StateKey: hero}] = id
-		cache.MarkSent(hero, id, at)
+		cache.MarkSent(hero, id)
 	}
 	return summary, nil
 }

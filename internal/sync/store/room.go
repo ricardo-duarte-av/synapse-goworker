@@ -10,6 +10,7 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
+	"github.com/ricardo-duarte-av/synapse-goworker/internal/platform/inviterule"
 	"github.com/ricardo-duarte-av/synapse-goworker/internal/sync/clientevent"
 	"github.com/ricardo-duarte-av/synapse-goworker/internal/sync/streamtoken"
 )
@@ -375,6 +376,44 @@ func (s *Store) ignoredUsers(ctx context.Context, userID string) (map[string]boo
 		out[user] = true
 	}
 	return out, nil
+}
+
+// InviteConfig is get_invite_config_for_user: the caller's invite rules,
+// whose IGNORE drops an invite from sync as the ignore list does.
+//
+// Read only when there is an invite to judge, and not cached: Synapse reads
+// it on every sync, which differs only in raising on a non-object
+// m.invite_permission_config, which the account data servlet never stores.
+func (s *Store) InviteConfig(ctx context.Context, userID string, msc4155Enabled bool) (*inviterule.Config, error) {
+	const q = `
+		SELECT account_data_type, content FROM account_data
+		 WHERE user_id = $1 AND account_data_type = ANY($2)`
+	types := []string{inviterule.MSC4380Type}
+	if msc4155Enabled {
+		types = append(types, inviterule.MSC4155Type)
+	}
+	rows, err := s.query(ctx, "InviteConfig", q, userID, types)
+	if err != nil {
+		return nil, fmt.Errorf("store: invite config: %w", err)
+	}
+	defer rows.Close()
+	got := map[string][]byte{}
+	for rows.Next() {
+		var typ string
+		var content *string
+		if err := rows.Scan(&typ, &content); err != nil {
+			return nil, fmt.Errorf("store: invite config: %w", err)
+		}
+		if content != nil {
+			got[typ] = []byte(*content)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: invite config: %w", err)
+	}
+	d4380, ok4380 := got[inviterule.MSC4380Type]
+	d4155, ok4155 := got[inviterule.MSC4155Type]
+	return inviterule.Load(d4380, ok4380, d4155, ok4155, msc4155Enabled), nil
 }
 
 // VisibilityExtras are the per-request facts a visibility decision needs

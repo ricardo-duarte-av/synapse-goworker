@@ -169,8 +169,8 @@ func initialProfiles(ctx context.Context, d Deps, userID string, all bool, field
 
 // incrementalProfiles: the profile_updates rows since the connection's
 // position, in stream order, a leave overriding an earlier join or update
-// and a join an earlier leave. A user who left the last shared room, or has
-// no profile, is null; one who joined a shared room, or a lazy room
+// and a join an earlier leave. A user who left the last shared room is
+// null; one who joined a shared room, or a lazy room
 // mentions, has all the fields asked for; anyone else only what changed,
 // a field gone from the profile listed as "removed".
 func incrementalProfiles(ctx context.Context, d Deps, in extensionInputs, all bool, wanted []string,
@@ -233,11 +233,8 @@ func incrementalProfiles(ctx context.Context, d Deps, in extensionInputs, all bo
 		if left[u] {
 			continue
 		}
-		p, ok := data[u]
-		if !ok {
-			out[u] = json.RawMessage(`null`)
-			continue
-		}
+		// No profile is an empty one (v1.166.0, #20332), not null.
+		p := data[u]
 		names := map[string]bool{}
 		if joined[u] || lazyUsers[u] {
 			for _, f := range p {
@@ -247,7 +244,9 @@ func incrementalProfiles(ctx context.Context, d Deps, in extensionInputs, all bo
 		for name := range changed[u] {
 			names[name] = true
 		}
-		if len(fields) > 0 {
+		// Narrowed whenever fields is given, `[]` included (v1.166.0
+		// filters in get_profile_data_for_users on `is not None`).
+		if !all {
 			for name := range names {
 				if !fields[name] {
 					delete(names, name)

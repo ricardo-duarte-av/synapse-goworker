@@ -33,7 +33,7 @@ import (
 // which is what the non-polling callers do.
 func incrementalSync(r *http.Request, d Deps, verdict clientauth.Verdict, sinceRaw string,
 	useStateAfter, fullState bool, f *filter.Collection, rooms []store.RoomForUser) (
-	[]byte, int, *matrixerr.Error) {
+	_ []byte, _ int, failed *matrixerr.Error) {
 
 	// A fresh memo per pass, not per request: a long poll runs this function
 	// many times on one request context, and an answer cached at the start of
@@ -52,7 +52,14 @@ func incrementalSync(r *http.Request, d Deps, verdict clientauth.Verdict, sinceR
 		return nil, http.StatusBadRequest, mxErr
 	}
 	now = now.AtLeast(since)
-	startLazyMembers(d, f, verdict.UserID, verdict.DeviceID, &since.Room)
+	// The rest of the pass builds through the device's lazy-member handle,
+	// finished only if it built a response (building_response).
+	ctx, lazy := beginLazyMembers(ctx, d, f, verdict.UserID, verdict.DeviceID, &since.Room, now.Room)
+	defer func() {
+		if failed == nil {
+			lazy.Finish()
+		}
+	}()
 
 	// The guarded caches may only answer for a token that replication has
 	// caught up to. Set once per pass, from the token this response will
@@ -455,6 +462,7 @@ func incrementalSync(r *http.Request, d Deps, verdict clientauth.Verdict, sinceR
 	if err != nil {
 		return nil, http.StatusInternalServerError, internalError(d, "ignored users", err)
 	}
+	rules := inviteRules(ctx, d, verdict.UserID)
 
 	invitedRooms := map[string]any{}
 	var inviteSenders []string
@@ -470,6 +478,12 @@ func incrementalSync(r *http.Request, d Deps, verdict clientauth.Verdict, sinceR
 		// the membership event is the inviter, which is exactly what Synapse
 		// checks against the ignore list.
 		if ignored[c.Sender] {
+			continue
+		}
+		// Nor one whose inviter the invite config IGNOREs (MSC4155).
+		if skip, err := rules.Ignores(c.Sender); err != nil {
+			return nil, http.StatusInternalServerError, internalError(d, "invite config", err)
+		} else if skip {
 			continue
 		}
 		invite, err := d.Store.InviteEvent(ctx, c.EventID, roomID, roomVersions[roomID])
@@ -898,13 +912,13 @@ func incrementalRoomEntry(ctx context.Context, d Deps, room store.RoomForUser, u
 			return nil, err
 		}
 	}
-	dedupeLazyMembers(d, f, userID, deviceID, stateIDs, changed, messages, fullState, now.Room)
+	dedupeLazyMembers(ctx, f, stateIDs, changed, messages, fullState)
 
 	summary := map[string]any{}
 	var summaryValue any = summary
 	if wantSummary(f, messages, stateIDs, limited, false) {
-		computed, err := roomSummary(ctx, d, room.RoomID, userID, deviceID, f, stateIDs,
-			messages, now.Room, now.Room)
+		computed, err := roomSummary(ctx, d, room.RoomID, userID, f, stateIDs,
+			messages, now.Room)
 		if err != nil {
 			return nil, err
 		}
@@ -1554,7 +1568,7 @@ func archivedRoomEntry(ctx context.Context, d Deps, roomID, userID, deviceID str
 		}
 		// compute_state_delta dedupes lazy-loaded members for a left room
 		// as for a joined one.
-		dedupeLazyMembers(d, f, userID, deviceID, stateIDs, changed, messages, fullState, now.Room)
+		dedupeLazyMembers(ctx, f, stateIDs, changed, messages, fullState)
 	}
 
 	// roomAD is the room's account data as the caller loaded it: all of it

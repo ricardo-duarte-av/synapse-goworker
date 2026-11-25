@@ -42,6 +42,9 @@ type Deps struct {
 	MSC2815Enabled bool
 	// MSC3391Enabled mirrors Synapse's experimental.msc3391_enabled.
 	MSC3391Enabled bool
+	// MSC4155Enabled is msc4155_enabled: an MSC4155 invite config's
+	// ignored users and servers hide their invites from sync.
+	MSC4155Enabled bool
 	// PushRuleFeatures gates individual base push rules.
 	PushRuleFeatures pushrules.Features
 	// MSC3773Enabled and MSC3874Enabled change only how a filter is read.

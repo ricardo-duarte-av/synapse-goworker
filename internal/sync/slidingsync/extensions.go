@@ -376,6 +376,34 @@ func e2eeExtension(ctx context.Context, d Deps, in extensionInputs) (*e2eeJSON, 
 	return out, nil
 }
 
+// classifyMemberDeltas is get_user_ids_changed's loop over other members'
+// deltas: who newly joined, was invited or knocked, and who left.
+func classifyMemberDeltas(deltas []store.MemberDelta) (newUsers, leftUsers map[string]bool) {
+	present := func(m string) bool { return m == "join" || m == "invite" || m == "knock" }
+	newUsers = map[string]bool{}
+	leftUsers = map[string]bool{}
+	for _, c := range deltas {
+		membership := c.Membership
+		if !c.HasEvent {
+			membership = ""
+		}
+		if present(membership) {
+			// invite -> join counts too (#20487, v1.166.0): the user's
+			// device list may have changed while they were only invited.
+			// join -> join is a profile change.
+			if !present(c.PrevMembership) ||
+				(membership == "join" && c.PrevMembership != "join") {
+				newUsers[c.UserID] = true
+				delete(leftUsers, c.UserID)
+			}
+		} else if present(c.PrevMembership) {
+			delete(newUsers, c.UserID)
+			leftUsers[c.UserID] = true
+		}
+	}
+	return newUsers, leftUsers
+}
+
 // deviceListUpdates is DeviceHandler.get_user_ids_changed: whose keys the
 // client should re-fetch, and whom it no longer shares a room with.
 //
@@ -430,24 +458,7 @@ func deviceListUpdates(ctx context.Context, d Deps, userID string,
 	if err != nil {
 		return nil, err
 	}
-	present := func(m string) bool { return m == "join" || m == "invite" || m == "knock" }
-	newUsers := map[string]bool{}
-	leftUsers := map[string]bool{}
-	for _, c := range deltas {
-		membership := c.Membership
-		if !c.HasEvent {
-			membership = ""
-		}
-		if present(membership) {
-			if !present(c.PrevMembership) {
-				newUsers[c.UserID] = true
-				delete(leftUsers, c.UserID)
-			}
-		} else if present(c.PrevMembership) {
-			delete(newUsers, c.UserID)
-			leftUsers[c.UserID] = true
-		}
-	}
+	newUsers, leftUsers := classifyMemberDeltas(deltas)
 
 	changed, err := d.Store.DeviceListChanges(ctx, userID, joinedIDs,
 		from.DeviceList.Stream, now.DeviceList.MaxStreamPos())

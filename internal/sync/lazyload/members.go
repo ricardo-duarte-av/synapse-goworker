@@ -22,29 +22,39 @@ func NewMembers(maxPerDevice int, ttl time.Duration) *MemberCache {
 	if maxPerDevice <= 0 {
 		maxPerDevice = DefaultMaxMembers
 	}
-	return newSessions(ttl, func() *SentMembers {
+	// reset_expiry_on_get (v1.166.0, #20435): a device's cache goes once
+	// it has been unused for the TTL, not the TTL after it was made.
+	s := newSessions(ttl, func() *SentMembers {
 		return &SentMembers{max: maxPerDevice, byUser: map[string]*list.Element{}, order: list.New()}
 	})
+	s.touch = true
+	return s
 }
 
 // SentMembers is Synapse's LazyLoadedMembersCache (handlers/sync.py,
-// v1.164.1): the membership events a lazy-loading client has been sent,
-// each with the `next_batch` room position of the response that carried it.
+// v1.166.0): the membership events a lazy-loading client has been sent,
+// each with the `next_batch` room position of the response that carried
+// it. Least recently used first; a lookup that matches counts as a use.
 //
-// A member may only be left out if the client processed that response. A
-// client that has syncs from its `next_batch` next, so a request from
-// `since` means it processed every response up to `since` and none after:
-// StartRequest forgets the entries recorded after `since` (a request the
-// client timed out and retried, or a reload from an older persisted token),
-// and an initial sync forgets everything. Least recently used first; a
-// lookup that matches counts as a use.
+// A client's syncs form a tree, each request pointing at its parent by
+// `since`. A member may be left out only if an ancestor response carried
+// it, and with concurrent requests (a retry, a reload from an older
+// token, two tabs) the cache cannot tell which response the client kept.
+// So, Synapse's three rules (#20435):
+//  1. a response trusts only entries recorded at or before its `since`;
+//  2. once built, it forgets the entries recorded after its `since`;
+//  3. it records what it sent only if its `next_batch` is after `newest`,
+//     the furthest any request's `since` or response's `next_batch` has
+//     reached for this device.
+//
+// Each response is built through Begin, which returns its handle; Finish,
+// called only when the response was built, applies rules 2 and 3.
 type SentMembers struct {
 	mu     sync.Mutex
 	max    int
 	byUser map[string]*list.Element
 	order  *list.List // of *sent, least recently used at the front
-	// newest bounds every entry's position, so StartRequest can skip the
-	// walk when nothing was recorded after `since`; nil when empty.
+	// newest is _newest: every entry is at or before it; only ever raised.
 	newest *streamtoken.RoomKey
 }
 
@@ -53,18 +63,105 @@ type sent struct {
 	at              streamtoken.RoomKey
 }
 
-// StartRequest is start_request, called at the start of each sync request
-// for this device that lazy-loads members; since is nil for an initial sync.
-func (m *SentMembers) StartRequest(since *streamtoken.RoomKey) {
+// Response is LazyLoadedMembersHandle: one response's view of the cache.
+// Safe for the concurrent room builders of one response.
+type Response struct {
+	cache *SentMembers
+	// since is the request's room position, nil for an initial sync.
+	since     *streamtoken.RoomKey
+	nextBatch streamtoken.RoomKey
+
+	mu     sync.Mutex
+	staged map[string]string // user -> event, in order
+	order  []string
+}
+
+// Begin is building_response's start, for a response from since (nil for
+// an initial sync) whose next_batch room position is nextBatch.
+func (m *SentMembers) Begin(since *streamtoken.RoomKey, nextBatch streamtoken.RoomKey) *Response {
 	if m == nil {
-		return
+		return nil
 	}
+	if since != nil {
+		m.mu.Lock()
+		m.raiseNewest(*since)
+		m.mu.Unlock()
+	}
+	return &Response{cache: m, since: since, nextBatch: nextBatch, staged: map[string]string{}}
+}
+
+// WasSent is the handle's was_sent: whether the client has received eventID
+// as userID's membership in a response that ended at or before since. A
+// match counts as a use.
+func (r *Response) WasSent(userID, eventID string) bool {
+	if r == nil || r.since == nil {
+		return false
+	}
+	m := r.cache
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	e, ok := m.byUser[userID]
+	if !ok {
+		return false
+	}
+	s := e.Value.(*sent)
+	if s.eventID != eventID || !s.at.IsBeforeOrEq(*r.since) {
+		return false
+	}
+	m.order.MoveToBack(e)
+	return true
+}
+
+// MarkSent stages that eventID is being sent as userID's membership.
+func (r *Response) MarkSent(userID, eventID string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.staged[userID]; !ok {
+		r.order = append(r.order, userID)
+	}
+	r.staged[userID] = eventID
+}
+
+// Finish is building_response's end, once the response has been built: the
+// entries after since are forgotten (rule 2), and what it staged is recorded
+// at next_batch if that is after newest (rule 3).
+func (r *Response) Finish() {
+	if r == nil {
+		return
+	}
+	m := r.cache
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.forgetAfter(r.since)
+	if m.newest != nil && r.nextBatch.IsBeforeOrEq(*m.newest) {
+		// Another request or response reached this position without
+		// having seen this response.
+		return
+	}
+	nb := r.nextBatch
+	m.newest = &nb
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, u := range r.order {
+		m.record(u, r.staged[u], r.nextBatch)
+	}
+}
+
+func (m *SentMembers) raiseNewest(at streamtoken.RoomKey) {
+	if m.newest == nil || m.newest.IsBeforeOrEq(at) {
+		m.newest = &at
+	}
+}
+
+// forgetAfter is _forget_after: the entries recorded after since go, all of
+// them for an initial sync. newest is left alone.
+func (m *SentMembers) forgetAfter(since *streamtoken.RoomKey) {
 	if since == nil {
 		m.byUser = map[string]*list.Element{}
 		m.order.Init()
-		m.newest = nil
 		return
 	}
 	if m.newest == nil || m.newest.IsBeforeOrEq(*since) {
@@ -78,35 +175,11 @@ func (m *SentMembers) StartRequest(since *streamtoken.RoomKey) {
 		}
 		e = next
 	}
-	// Everything left is at or before `since`.
-	at := *since
-	m.newest = &at
 }
 
-// WasSent is was_sent: whether eventID is the membership of userID last
-// sent. A match counts as a use.
-func (m *SentMembers) WasSent(userID, eventID string) bool {
-	if m == nil {
-		return false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	e, ok := m.byUser[userID]
-	if !ok || e.Value.(*sent).eventID != eventID {
-		return false
-	}
-	m.order.MoveToBack(e)
-	return true
-}
-
-// MarkSent is mark_sent: eventID is being sent in the response whose
-// next_batch room position is at.
-func (m *SentMembers) MarkSent(userID, eventID string, at streamtoken.RoomKey) {
-	if m == nil {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// record is record: eventID is userID's membership the client received in
+// the response ending at at.
+func (m *SentMembers) record(userID, eventID string, at streamtoken.RoomKey) {
 	if e, ok := m.byUser[userID]; ok {
 		*e.Value.(*sent) = sent{userID: userID, eventID: eventID, at: at}
 		m.order.MoveToBack(e)
@@ -118,9 +191,5 @@ func (m *SentMembers) MarkSent(userID, eventID string, at streamtoken.RoomKey) {
 		m.order.Remove(e)
 		delete(m.byUser, e.Value.(*sent).userID)
 	}
-	// Only move the bound forwards: a response that started earlier may
-	// record its entries after a later one has.
-	if m.newest == nil || m.newest.IsBeforeOrEq(at) {
-		m.newest = &at
-	}
+	m.raiseNewest(at)
 }

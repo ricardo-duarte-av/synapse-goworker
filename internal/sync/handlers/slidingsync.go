@@ -340,6 +340,7 @@ func (d Deps) slidingDeps() slidingsync.Deps {
 		ServerName:       d.ServerName,
 		MSC4354Enabled:   d.MSC4354Enabled,
 		MSC3391Enabled:   d.MSC3391Enabled,
+		MSC4155Enabled:   d.MSC4155Enabled,
 		MSC4308Enabled:   d.MSC4308Enabled,
 		PushRuleFeatures: d.PushRuleFeatures,
 

@@ -135,7 +135,9 @@ func TestProfilesExtension(t *testing.T) {
 		if bob.Get("updated").Raw != `{"m.status":{"text":"away"}}` || bob.Get("removed").Raw != `["avatar_url"]` {
 			t.Errorf("bob: %s", bob.Raw)
 		}
-		if r.Get(`users.@dave:x`).Raw != `null` || r.Get(`users.@erin:x`).Raw != `null` {
+		// dave left: null. erin joined with no profile: nothing, since
+		// v1.166.0 (#20332) reads no profile as an empty one.
+		if r.Get(`users.@dave:x`).Raw != `null` || r.Get(`users.@erin:x`).Exists() {
 			t.Errorf("dave and erin: %s", r.Raw)
 		}
 		// carol is mentioned by a lazy room: every field.
@@ -153,6 +155,12 @@ func TestProfilesExtension(t *testing.T) {
 		}
 		if v, _ := profilesExtension(ctx, d, profilesInputs(nil), &ProfilesExtension{Enabled: true, Fields: []string{}}); v != nil {
 			t.Errorf("empty fields: %+v", v)
+		}
+		// Incrementally too (v1.166.0): no rows are read, so no leaver's
+		// null, and the lazy room's carol has no field left.
+		from := streamtoken.Token{ProfileUpdates: 1}
+		if v, _ := profilesExtension(ctx, d, profilesInputs(&from), &ProfilesExtension{Enabled: true, Fields: []string{}}); v != nil {
+			t.Errorf("empty fields, incremental: %+v", v)
 		}
 	})
 	t.Run("disabled", func(t *testing.T) {

@@ -49,9 +49,10 @@ type Key struct {
 }
 
 // Sessions holds one T per device, each forgotten DefaultTTL (or the TTL
-// given) after it was created: Synapse's ExpiringCache without
-// reset_expiry_on_get.
+// given) after it was created: Synapse's ExpiringCache; with touch, after it
+// was last used (reset_expiry_on_get).
 type Sessions[T any] struct {
+	touch     bool
 	mu        sync.Mutex
 	entries   map[Key]session[T]
 	ttl       time.Duration
@@ -103,6 +104,10 @@ func (c *Sessions[T]) For(key Key) *T {
 
 	e, ok := c.entries[key]
 	if ok && now.Sub(e.created) < c.ttl {
+		if c.touch {
+			e.created = now
+			c.entries[key] = e
+		}
 		return e.v
 	}
 	e = session[T]{v: c.make(), created: now}

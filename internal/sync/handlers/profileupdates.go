@@ -123,8 +123,8 @@ func initialProfileUpdates(ctx context.Context, d Deps, userID string, wanted []
 }
 
 // incrementalProfileUpdates: the profile_updates rows the caller receives
-// since its last sync. A user who left the last shared room is null; one
-// with no profile is null; otherwise the changed fields, or all the fields
+// since its last sync. A user who left the last shared room is null;
+// otherwise the changed fields, or all the fields
 // asked for of a user who joined a shared room, or of a user a lazy-loading
 // sync mentions (less what this device was recently sent unchanged).
 func incrementalProfileUpdates(ctx context.Context, d Deps, userID, deviceID string, wanted []string,
@@ -176,12 +176,10 @@ func incrementalProfileUpdates(ctx context.Context, d Deps, userID, deviceID str
 			sent = d.ProfileFieldsSent.For(lazyload.Key{UserID: userID, DeviceID: deviceID})
 		}
 		for u := range users {
-			p, ok := data[u]
-			if !ok {
-				// Tells the client to forget the user's profile.
-				out[u] = json.RawMessage(`null`)
-				continue
-			}
+			// No profile is an empty one (v1.166.0, #20332): its changed
+			// fields go down as null, and nothing else does. Before, the
+			// whole profile was null.
+			p := data[u]
 			// The fields it has and the fields that changed (a removed
 			// field goes down as null), within base.
 			base := fields

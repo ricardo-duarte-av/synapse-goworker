@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -23,33 +24,37 @@ func TestDedupeLazyMembersFullState(t *testing.T) {
 	c := store.StateKey{Type: memberType, StateKey: "@c:x"}
 	block := func() map[store.StateKey]string { return map[store.StateKey]string{b: "$b", c: "$c"} }
 
-	startLazyMembers(d, f, "@a:x", "D", nil)
+	// pass runs one response's dedupe from since to next, and finishes it.
+	pass := func(since *streamtoken.RoomKey, next int64, block map[store.StateKey]string,
+		changed map[store.StateKey]bool, fullState bool) {
+		ctx, h := beginLazyMembers(context.Background(), d, f, "@a:x", "D", since, streamtoken.Live(next))
+		dedupeLazyMembers(ctx, f, block, changed, nil, fullState)
+		h.Finish()
+	}
+	key := func(n int64) *streamtoken.RoomKey { k := streamtoken.Live(n); return &k }
+
 	first := block()
-	dedupeLazyMembers(d, f, "@a:x", "D", first, nil, nil, true, streamtoken.Live(10))
+	pass(nil, 10, first, nil, true)
 	if len(first) != 2 {
 		t.Fatalf("initial: %v", first)
 	}
 
 	full := block()
-	dedupeLazyMembers(d, f, "@a:x", "D", full, nil, nil, true, streamtoken.Live(11))
+	pass(key(10), 11, full, nil, true)
 	if len(full) != 2 {
 		t.Errorf("full state filtered: %v", full)
 	}
 
-	since := streamtoken.Live(11)
-	startLazyMembers(d, f, "@a:x", "D", &since)
 	inc := block()
-	dedupeLazyMembers(d, f, "@a:x", "D", inc, map[store.StateKey]bool{c: true}, nil, false, streamtoken.Live(12))
+	pass(key(11), 12, inc, map[store.StateKey]bool{c: true}, false)
 	if _, ok := inc[b]; ok || inc[c] != "$c" {
 		t.Errorf("incremental: want b left out, c sent as changed: %v", inc)
 	}
 
-	// The client lost the response at 12 and retries from 10: what was
-	// recorded at 11 and 12 is forgotten.
-	back := streamtoken.Live(10)
-	startLazyMembers(d, f, "@a:x", "D", &back)
+	// The client lost the responses after 10 and retries from it: what was
+	// recorded at 11 and 12 is not trusted.
 	retry := block()
-	dedupeLazyMembers(d, f, "@a:x", "D", retry, nil, nil, false, streamtoken.Live(13))
+	pass(key(10), 13, retry, nil, false)
 	if len(retry) != 2 {
 		t.Errorf("retry from 10: %v", retry)
 	}

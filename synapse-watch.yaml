@@ -29,7 +29,22 @@
 #   20465 20467;
 # - dismissed: 20425 (MSC4143 stable: main's endpoints), 20422 (in v1.164.1
 #   already, ported then), 20369 (an index), 20359 and 20417 (no behaviour).
-reviewed: v1.165.0
+# v1.166.0 (2026-11-25), ahead of both hosts (still 1.165.0):
+# - ported: 20487 (invite -> join in sliding sync's device_lists.changed),
+#   20476 (an empty m.invite_permission_config lets MSC4155 apply; now
+#   platform/inviterule, which also gave sync the IGNORE rule it never
+#   had: legacy, incremental and sliding sync drop invites MSC4155
+#   ignores), 20332's sync half (no profile is an empty one, not null;
+#   `fields: []` narrows to nothing), 20435 (the lazy-member cache's three
+#   rules per response, and its expiry from last use);
+# - left to main: 20332's /profile/query (msc4536_enabled), 20499 (only
+#   rooms we are not in, which the creator hands over), 20299 (the
+#   appservice proxy and /rtc/transports; av's lk-reg.yaml claims exactly
+#   rtc/livekit, which 1.166's exact match still accepts), 20404 (MSC4388);
+# - dismissed: 20436 (the state-DAG walk is main's; elsewhere an unused
+#   parameter), 20282 (media), 20402 (logging), 20490 (a docs note), 20495
+#   (planner statistics, which our device-list queries share).
+reviewed: v1.166.0
 
 # Ported or dismissed past a component's reviewed tag:
 handled: []
@@ -66,6 +81,8 @@ components:
       - synapse/http/proxyagent.py
       - synapse/http/site.py
       - synapse/push/bulk_push_rule_evaluator.py
+      - synapse/storage/invite_rule.py
+      - synapse/storage/databases/main/account_data.py
       - synapse/replication/http/_base.py
       - synapse/replication/http/send_events.py
       - synapse/replication/http/streams.py
@@ -92,6 +109,9 @@ components:
   sync:
     code: internal/sync
     synapse:
+      - synapse/handlers/device.py
+      - synapse/storage/invite_rule.py
+      - synapse/storage/databases/main/account_data.py
       - synapse/api/auth/base.py
       - synapse/api/filtering.py
       - synapse/api/ratelimiting.py

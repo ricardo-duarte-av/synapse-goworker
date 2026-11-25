@@ -216,6 +216,7 @@ func New(ctx context.Context, cfg Settings) (*Sync, error) {
 		Log:            log,
 		MSC4354Enabled: flag("msc4354_enabled", false),
 		MSC3391Enabled: flag("msc3391_enabled", false),
+		MSC4155Enabled: flag("msc4155_enabled", false),
 		MSC2815Enabled: flag("msc2815_enabled", false),
 		// include_profile_updates_in_sync: MSC4429 and MSC4262.
 		ProfileUpdatesInSync: cfg.Synapse.Current().IncludeProfileUpdatesInSync,

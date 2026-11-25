@@ -19,6 +19,7 @@ import (
 //	carol  joins a room alice is in (3); has a display name
 //	dave   leaves the last room alice shares with him (4)
 //	frank  changes a field alice does not ask for (5)
+//	gina   removes her display name, and has no profile row left (6)
 func newProfileUpdatesFixture(t *testing.T) Deps {
 	t.Helper()
 	f := newStateFixture(t)
@@ -37,9 +38,10 @@ func newProfileUpdatesFixture(t *testing.T) Deps {
 		(2, 'm', '@bob:example.org', 'update', '["displayname"]', 0),
 		(3, 'm', '@carol:example.org', 'joined_room', NULL, 0),
 		(4, 'm', '@dave:example.org', 'left_room', NULL, 0),
-		(5, 'm', '@frank:example.org', 'update', '["x.other"]', 0)`)
+		(5, 'm', '@frank:example.org', 'update', '["x.other"]', 0),
+		(6, 'm', '@gina:example.org', 'update', '["displayname"]', 0)`)
 	x(`INSERT INTO profile_updates_per_user (stream_id, user_id, inserted_ts) VALUES
-		(2, '@alice:example.org', 0), (3, '@alice:example.org', 0), (4, '@alice:example.org', 0), (5, '@alice:example.org', 0)`)
+		(2, '@alice:example.org', 0), (3, '@alice:example.org', 0), (4, '@alice:example.org', 0), (5, '@alice:example.org', 0), (6, '@alice:example.org', 0)`)
 	d := f.deps
 	d.ProfileUpdatesInSync = true
 	d.ProfileFieldsSent = lazyload.New(0, 0)
@@ -88,6 +90,18 @@ func TestSyncProfileUpdates(t *testing.T) {
 			r.Get(`@carol:example\.org.profile_updates`).Raw != `{"displayname":"Carol"}` ||
 			r.Get(`@dave:example\.org.profile_updates`).Raw != `null` ||
 			r.Get(`@frank:example\.org`).Exists() {
+			t.Fatalf("%s", r.Raw)
+		}
+	})
+	t.Run("incremental: no profile row is an empty profile", func(t *testing.T) {
+		// v1.166.0 (#20332): the changed field as null, not the whole
+		// profile.
+		since := tok(5)
+		got, err := syncProfileUpdates(ctx, d, f, "@alice:example.org", "DEV", &since, tok(6), nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := render(got); r.Get(`@gina:example\.org.profile_updates`).Raw != `{"displayname":null}` {
 			t.Fatalf("%s", r.Raw)
 		}
 	})
