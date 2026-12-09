@@ -45,6 +45,59 @@ func (s *Store) DidForget(ctx context.Context, userID, roomID string) (bool, err
 	return n == 0, nil
 }
 
+// OutOfBandLeave is v1.167's test in check_user_in_room (#20500): the leave
+// is an outlier with out_of_band_membership set, a rejected remote invite or
+// a rescinded knock stored while this server was not in the room, so the
+// user was never in it as far as this server knows. An event that cannot be
+// read is not one.
+func (s *Store) OutOfBandLeave(ctx context.Context, eventID string) (bool, error) {
+	const q = `
+		SELECT e.outlier,
+		       COALESCE(ej.internal_metadata::jsonb ->> 'out_of_band_membership', 'false')
+		  FROM events e
+		  JOIN event_json ej ON ej.event_id = e.event_id
+		 WHERE e.event_id = $1`
+	var outlier bool
+	var oob string
+	err := s.queryRow(ctx, "OutOfBandLeave", q, eventID).Scan(&outlier, &oob)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: out-of-band leave: %w", err)
+	}
+	return outlier && oob == "true", nil
+}
+
+// OutOfBandMemberships says which of the membership events are outliers
+// with out_of_band_membership set, the test _get_all_rooms makes of a left
+// room's leave since v1.167 (#20453).
+func (s *Store) OutOfBandMemberships(ctx context.Context, eventIDs []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(eventIDs) == 0 {
+		return out, nil
+	}
+	const q = `
+		SELECT e.event_id
+		  FROM events e
+		  JOIN event_json ej ON ej.event_id = e.event_id
+		 WHERE e.event_id = ANY($1) AND e.outlier
+		   AND COALESCE(ej.internal_metadata::jsonb ->> 'out_of_band_membership', 'false') = 'true'`
+	rows, err := s.query(ctx, "OutOfBandMemberships", q, eventIDs)
+	if err != nil {
+		return nil, fmt.Errorf("store: out-of-band memberships: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("store: out-of-band memberships: %w", err)
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
 // IsPartialStateRoom reports a room joined over faster joins whose state is
 // not yet complete. Synapse makes a read of its current state wait for the
 // rest (await_full_state); this worker leaves such a room to Synapse.
@@ -223,11 +276,16 @@ func (l stateLoader) Delta(ctx context.Context, group int64) (int64, bool, state
 	delta := statecache.Map{}
 	for rows.Next() {
 		var k statecache.Key
-		var id string
+		var id *string
 		if err := rows.Scan(&k.Type, &k.StateKey, &id); err != nil {
 			return 0, false, nil, fmt.Errorf("store: state delta: %w", err)
 		}
-		delta[k] = id
+		if id == nil {
+			// A tombstone (v1.167, #20556): no delta, as
+			// get_state_group_delta answers; the cache reads it whole.
+			return 0, false, nil, nil
+		}
+		delta[k] = *id
 	}
 	return prev, true, delta, rows.Err()
 }
@@ -251,10 +309,13 @@ func (l stateLoader) Full(ctx context.Context, group int64) (statecache.Map, err
 			SELECT prev_state_group FROM state_group_edges e, sgs s
 			WHERE s.state_group = e.state_group
 		)
+		SELECT * FROM (
 		SELECT DISTINCT ON (type, state_key) type, state_key, event_id
 		  FROM state_groups_state
 		 INNER JOIN sgs USING (state_group)
-		 ORDER BY type, state_key, state_group DESC`, group)
+		 ORDER BY type, state_key, state_group DESC
+		-- v1.167 (#20556): a NULL event_id is a tombstone, the key absent.
+		) nearest WHERE event_id IS NOT NULL`, group)
 	if err != nil {
 		return nil, fmt.Errorf("store: state for group: %w", err)
 	}

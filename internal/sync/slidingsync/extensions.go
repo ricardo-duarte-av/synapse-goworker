@@ -72,7 +72,9 @@ func buildExtensions(
 	news := false
 	ext := in.Request.Extensions
 	if ext == nil {
-		return out, false, nil
+		// `sync_config.extensions or Extensions()`: the sticky events
+		// bookkeeping below still runs.
+		ext = &Extensions{}
 	}
 
 	if ext.ToDevice != nil && ext.ToDevice.Enabled {
@@ -788,7 +790,9 @@ func receiptsExtension(
 			initial = append(initial, roomID)
 			continue
 		}
-		if room := in.Rooms[roomID]; room != nil && (room.Initial || room.UnstableExpandedTimeline) {
+		// Only rooms actually in the response (`if room_result:`, 1.167):
+		// rooms fetched for their sticky events alone are not.
+		if room := in.Rooms[roomID]; room != nil && roomIsNews(room) && (room.Initial || room.UnstableExpandedTimeline) {
 			initial = append(initial, roomID)
 			continue
 		}
@@ -1020,101 +1024,65 @@ type stickyRoomJSON struct {
 }
 
 // stickyEventsExtension is get_sticky_events_extension_response (Synapse
-// 1.165, #20363 and #20431). It returns nil, and the extension is left out,
-// when it is off or no room has a sticky event the user may see; it is
-// called with req nil (off) too, because rooms that gain sticky events
-// while out of scope are still tracked, so turning it back on, or a room
-// coming back into scope, delivers what was missed.
+// 1.167, #20376). The sticky events are fetched per room with the room's
+// data (GetRoomData, RoomResult.Sticky), each room within the limit on its
+// own; this collects them from every room fetched, sent or not, and keeps
+// track of the rooms out of scope, so a room coming back into scope, or
+// the extension being turned back on, delivers what was missed. It is
+// called with req nil (off) too, for that reason. It returns nil, and the
+// extension is left out, when it is off or no room has a sticky event the
+// user may see.
 //
-// There is no `since` of its own: the connection position carries it. Each
-// in-scope room is read from the start of the stream (its first time, a
-// newly joined room, or one sent from scratch), from where it was left
-// (PREVIOUSLY), or from the request's pos (LIVE). The limit is shared,
-// rooms in groups by where they start; a group the budget runs out in is
-// left PREVIOUSLY at the position it reached, so the next response goes on
-// from there without holding the pos back.
-//
-// Events already in a room's timeline are dropped when serialising, and
-// may leave a room with an empty list: the decision to send a room is made
-// before that, as Synapse's servlet makes it after the handler.
+// Events already in a room's timeline are dropped when serialising
+// (_serialise_sticky_events), and may leave a room with an empty list: the
+// decision to send a room is made before that.
 func stickyEventsExtension(
 	ctx context.Context, d Deps, in extensionInputs, req *StickyEventsExtension,
 ) (*stickyEventsJSON, error) {
-	if req == nil || !req.Enabled {
-		return nil, recordStickyOutOfScope(ctx, d, in, nil)
+	relevant := map[string]bool{}
+	for roomID, room := range in.Rooms {
+		if room.Sticky != nil {
+			relevant[roomID] = true
+		}
 	}
-	relevant := relevantRooms(in, &req.ExtensionScope)
-	if len(relevant) == 0 {
-		return nil, recordStickyOutOfScope(ctx, d, in, nil)
-	}
-
-	byRoom, err := selectStickyEvents(ctx, d, in, req, relevant)
-	if err != nil {
+	if err := recordStickyOutOfScope(ctx, d, in, relevant); err != nil {
 		return nil, err
+	}
+	if req == nil || !req.Enabled {
+		return nil, nil
 	}
 
 	out := &stickyEventsJSON{Rooms: map[string]stickyRoomJSON{}}
-	for _, roomID := range sortedKeys(boolSet(byRoom)) {
-		ids := byRoom[roomID]
-		version := ""
-		if r, ok := in.Membership[roomID]; ok {
-			version = r.RoomVersion
-		}
-		events, err := d.Store.EventsByID(ctx, ids, version)
-		if err != nil {
-			return nil, err
-		}
-		loaded := make([]store.TimelineEvent, 0, len(ids))
-		for _, id := range ids {
-			ev, ok := events[id]
-			if !ok {
-				// The sticky row outlived its event, which a purge can do.
-				continue
-			}
-			loaded = append(loaded, store.TimelineEvent{
-				Stored: ev.Stored, Sender: ev.Sender, StateKey: ev.StateKey,
-			})
-		}
-
-		// The ordinary visibility filter, which since Synapse v1.164 exempts
-		// a still-sticky event from history visibility itself (#20295):
-		// "Any joined user is authorised to see sticky events for the
-		// duration they remain sticky." It also works out the caller's
-		// membership at each event, which MSC4115 puts in `unsigned`.
-		// get_events_as_list without prev content: what a cached copy carries.
-		for i := range loaded {
-			d.Store.AttachCachedPrevContent(&loaded[i].Stored)
-		}
-		filtered, err := eventfilter.ForClient(ctx, d.Store, roomID, in.UserID,
-			loaded, false, in.NowMS, d.MSC4354Enabled, nil)
-		if err != nil {
-			return nil, err
-		}
-		if len(filtered.Events) == 0 {
-			// Nothing this user may see: the room is not sent at all.
+	for _, roomID := range sortedKeys(relevant) {
+		room := in.Rooms[roomID]
+		sticky := room.Sticky
+		if len(sticky.Events) == 0 {
+			// Nothing this user may see: the room is not in the extension.
 			continue
 		}
 
 		// Already in the room's timeline: the client learns of them there.
 		inTimeline := map[string]bool{}
-		if room := in.Rooms[roomID]; room != nil {
-			for _, ev := range room.Timeline {
-				inTimeline[gjson.GetBytes(ev, "event_id").String()] = true
-			}
+		for _, ev := range room.Timeline {
+			inTimeline[gjson.GetBytes(ev, "event_id").String()] = true
+		}
+		ids := make([]string, 0, len(sticky.Events))
+		for _, ev := range sticky.Events {
+			ids = append(ids, ev.EventID)
 		}
 		redactions, err := d.Store.Redactions(ctx, ids)
 		if err != nil {
 			return nil, err
 		}
-		cfg := d.EventConfigAdmin(in.UserID, in.DeviceID, 0, filtered.AdminMetadata)
+		cfg := d.EventConfigAdmin(in.UserID, in.DeviceID, 0, sticky.AdminMetadata)
 		rendered := []json.RawMessage{}
-		for i, ev := range filtered.Events {
+		for i, ev := range sticky.Events {
 			if inTimeline[ev.EventID] {
 				continue
 			}
 			stored := ev.Stored
-			if i < len(filtered.Memberships) {
-				stored.Membership = filtered.Memberships[i]
+			if i < len(sticky.Memberships) {
+				stored.Membership = sticky.Memberships[i]
 			}
 			if err := eventfilter.AttachRedaction(&stored, redactions, in.NowMS, cfg); err != nil {
 				return nil, err
@@ -1131,96 +1099,10 @@ func stickyEventsExtension(
 		}
 		out.Rooms[roomID] = stickyRoomJSON{Events: rendered}
 	}
-
-	if err := recordStickyOutOfScope(ctx, d, in, relevant); err != nil {
-		return nil, err
-	}
 	if len(out.Rooms) == 0 {
 		return nil, nil
 	}
 	return out, nil
-}
-
-// selectStickyEvents reads the sticky events of the in-scope rooms, by
-// group and within the limit, and records in in.New how far each room was
-// sent: the first half of get_sticky_events_extension_response.
-func selectStickyEvents(ctx context.Context, d Deps, in extensionInputs,
-	req *StickyEventsExtension, relevant map[string]bool) (map[string][]string, error) {
-
-	var initial []string
-	previously := map[string][]string{} // last token -> rooms
-	var live []string
-	for _, roomID := range sortedKeys(relevant) {
-		if in.From == nil || in.NewlyJoined[roomID] {
-			initial = append(initial, roomID)
-			continue
-		}
-		if room := in.Rooms[roomID]; room != nil && room.Initial {
-			initial = append(initial, roomID)
-			continue
-		}
-		switch status := in.Previous.StickyEvents.HaveSentRoom(roomID); status.Status {
-		case slidingstore.FlagLive:
-			live = append(live, roomID)
-		case slidingstore.FlagPreviously:
-			previously[status.LastToken] = append(previously[status.LastToken], roomID)
-		default:
-			initial = append(initial, roomID)
-		}
-	}
-
-	type group struct {
-		rooms []string
-		from  int64
-		token string // as recorded
-	}
-	var groups []group
-	if len(initial) > 0 {
-		// StreamToken.START: every unexpired sticky event.
-		groups = append(groups, group{initial, 0, "0"})
-	}
-	for _, token := range sortedKeys(boolSet(previously)) {
-		from, err := stickyPosition(token)
-		if err != nil {
-			// A position we did not write: start the rooms over, which
-			// re-sends rather than skips.
-			groups = append(groups, group{previously[token], 0, token})
-			continue
-		}
-		groups = append(groups, group{previously[token], from, token})
-	}
-	if len(live) > 0 {
-		from := in.From.StickyEvents
-		groups = append(groups, group{live, from, strconv.FormatInt(from, 10)})
-	}
-
-	remaining := min(req.Limit, stickyMaxEventsInSync)
-	byRoom := map[string][]string{}
-	for _, g := range groups {
-		if remaining <= 0 {
-			// Out of budget: these rooms resume where they would have
-			// started.
-			in.New.StickyEvents.RecordPartiallySentRooms(g.rooms, g.token)
-			continue
-		}
-		readTo, rows, err := d.Store.StickyEvents(ctx, g.rooms, g.from, in.Now.StickyEvents, in.NowMS, remaining)
-		if err != nil {
-			return nil, err
-		}
-		read := 0
-		for roomID, ids := range rows {
-			byRoom[roomID] = append(byRoom[roomID], ids...)
-			read += len(ids)
-		}
-		if read >= remaining {
-			in.New.StickyEvents.RecordPartiallySentRooms(g.rooms, strconv.FormatInt(readTo, 10))
-		} else {
-			in.New.StickyEvents.RecordSentRooms(g.rooms)
-		}
-		remaining -= read
-	}
-
-	return byRoom, nil
 }
 
 // recordStickyOutOfScope is _record_sticky_events_in_out_of_scope_rooms:
@@ -1257,9 +1139,6 @@ func stickyPosition(token string) (int64, error) {
 	}
 	return mw.Stream, nil
 }
-
-// stickyMaxEventsInSync is Synapse's StickyEvent.MAX_EVENTS_IN_SYNC.
-const stickyMaxEventsInSync = 100
 
 // pushRulesEvent renders the synthesised m.push_rules account data event.
 func pushRulesEvent(ctx context.Context, d Deps, userID string) (json.RawMessage, error) {

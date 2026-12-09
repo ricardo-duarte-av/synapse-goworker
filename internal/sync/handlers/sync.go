@@ -423,12 +423,42 @@ func initialSyncV2(r *http.Request, d Deps, verdict clientauth.Verdict, useState
 	// `now`: a departed member is not entitled to what happened after they
 	// went. Synapse expresses that by setting both upto_token and end_token to
 	// the leave position.
+	//
+	// An out-of-band leave (a rejected remote invite, a rescinded knock) is
+	// not in the room's timeline, so since v1.167 (#20453) it is handed in
+	// as the window, and the history the user may see goes before it.
+	// Unlike the incremental path, the room's state is still sent: the
+	// client has nothing yet.
+	archiveIDs := make([]string, 0, len(toArchive))
+	for _, room := range toArchive {
+		archiveIDs = append(archiveIDs, room.EventID)
+	}
+	outOfBand, err := d.Store.OutOfBandMemberships(ctx, archiveIDs)
+	if err != nil {
+		return nil, http.StatusInternalServerError, internalError(d, "out-of-band leaves", err)
+	}
 	for _, room := range toArchive {
 		group.Go(func() error {
 			leaveKey := streamtoken.Live(room.StreamOrdering)
+			src := timelineSource{upto: now.WithRoomKey(leaveKey), initialSync: true}
+			if outOfBand[room.EventID] {
+				// get_events: a rejected leave is not returned, and the
+				// room is then built as any other.
+				events, err := d.Store.EventsByID(gctx, []string{room.EventID}, room.RoomVersion)
+				if err != nil {
+					return err
+				}
+				if ev, ok := events[room.EventID]; ok {
+					src.potential = []store.TimelineEvent{{
+						Stored: ev.Stored, Sender: ev.Sender, StateKey: ev.StateKey,
+						IsState: true, StreamOrdering: room.StreamOrdering,
+					}}
+					src.hasPotential = true
+				}
+			}
 			entry, err := syncRoomEntry(gctx, d, room, verdict.UserID, leaveKey, timeNow, cfg,
 				accountDataByRoom[room.RoomID], now, useStateAfter, f, verdict.DeviceID, true,
-				timelineSource{upto: now.WithRoomKey(leaveKey)}, nil, false, nil, true)
+				src, nil, false, nil, true)
 			if err != nil {
 				return err
 			}
@@ -651,6 +681,10 @@ type timelineSource struct {
 	// newlyJoined makes the timeline limited whatever the pagination says: the
 	// client has none of this room's history.
 	newlyJoined bool
+	// initialSync is an initial /sync (Synapse's since_token None). It only
+	// changes anything with a window: an archived room's out-of-band leave,
+	// which then goes after the room's history (v1.167, #20453).
+	initialSync bool
 	// announcement, when set, makes this a server announcement room shown to
 	// a user who is not in it: see announcementView.
 	announcement *announcementView
@@ -677,7 +711,7 @@ func syncRoomEntry(ctx context.Context, d Deps, room store.RoomForUser, userID s
 	// No `since` in either case: a newly joined room is paginated as history,
 	// exactly as an initial sync is, because the client has none of it.
 	messages, memberships, prevBatch, limited, err := loadFilteredRecents(ctx, d, room, userID,
-		now, src.upto, nil, src.potential, src.hasPotential, src.newlyJoined, timeNow, f, nil)
+		now, src.upto, nil, src.potential, src.hasPotential, src.newlyJoined, src.initialSync, timeNow, f, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -922,7 +956,7 @@ func syncRoomEntry(ctx context.Context, d Deps, room store.RoomForUser, userID s
 		// populated, and not missing.
 		"summary": summaryValue,
 	}
-	applyUnreadCounts(entry, unread, f, d.MSC3773Enabled)
+	applyUnreadCounts(entry, unread, f, d.MSC3773Enabled, d.MSC2654Enabled)
 	if stickyBlock != nil {
 		entry["msc4354_sticky"] = stickyBlock
 	}

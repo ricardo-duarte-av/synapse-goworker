@@ -173,6 +173,7 @@ func New(ctx context.Context, s Settings) (*App, error) {
 		MSC4069:               hs.Flag("msc4069_profile_inhibit_propagation", false),
 
 		IncludeProfileUpdatesInSync: hs.IncludeProfileUpdatesInSync,
+		PreventRoomEncryptionSetup:  hs.PreventRoomEncryptionSetup,
 	}
 	// Our own table, which profile propagations survive restarts in. Without
 	// it, profile writes are main's.

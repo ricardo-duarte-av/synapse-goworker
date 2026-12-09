@@ -246,11 +246,11 @@ func roomMessages(ctx context.Context, d Deps, verdict clientauth.Verdict, roomI
 	}
 	inRoom := m.Membership == "join"
 	if m.Membership == "leave" {
-		forgot, err := d.Store.DidForget(ctx, verdict.UserID, roomID)
+		departed, what, err := departedMember(ctx, d, verdict.UserID, roomID, m.EventID)
 		if err != nil {
-			return fail("forgotten", err)
+			return fail(what, err)
 		}
-		inRoom = !forgot
+		inRoom = departed
 	}
 	membership, memberEventID := m.Membership, m.EventID
 	if !inRoom {

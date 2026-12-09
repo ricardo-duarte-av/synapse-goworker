@@ -300,10 +300,13 @@ const qStateForGroup = `
 		SELECT prev_state_group FROM state_group_edges e, sgs s
 		WHERE s.state_group = e.state_group
 	)
+	SELECT * FROM (
 	SELECT DISTINCT ON (type, state_key) type, state_key, event_id
 	FROM state_groups_state
 	INNER JOIN sgs USING (state_group)
-	ORDER BY type, state_key, state_group DESC`
+	ORDER BY type, state_key, state_group DESC
+	-- v1.167 (#20556): a NULL event_id is a tombstone, the key absent.
+	) nearest WHERE event_id IS NOT NULL`
 
 // StateForGroup resolves a state group to its full state map.
 //
@@ -376,7 +379,9 @@ func (s *Store) StateHops(ctx context.Context, group int64) (int, error) {
 }
 
 // StateDelta is one link of a group's delta chain: the group it builds on
-// (hasPrev false for a group stored in full) and its own rows, which override
+// (hasPrev false for a group stored in full, or, as get_state_group_delta
+// has it since v1.167, for one whose delta holds a tombstone) and its own
+// rows, which override
 // the prev group's. Synapse keeps chains short (it stores a full group every
 // 100 deltas), and a delta is usually a single row.
 func (s *Store) StateDelta(ctx context.Context, group int64) (prev int64, hasPrev bool, delta pdu.StateMap, err error) {
@@ -395,11 +400,17 @@ func (s *Store) StateDelta(ctx context.Context, group int64) (prev int64, hasPre
 	delta = pdu.StateMap{}
 	for rows.Next() {
 		var k pdu.StateKey
-		var id string
+		var id *string
 		if err := rows.Scan(&k.Type, &k.StateKey, &id); err != nil {
 			return 0, false, nil, fmt.Errorf("pdustore: scan delta: %w", err)
 		}
-		delta[k] = id
+		if id == nil {
+			// A tombstone (v1.167, #20556): get_state_group_delta answers
+			// (None, None), no delta, as for a group stored in full, since
+			// its callers cannot apply one yet.
+			return 0, false, nil, nil
+		}
+		delta[k] = *id
 	}
 	return prev, true, delta, rows.Err()
 }

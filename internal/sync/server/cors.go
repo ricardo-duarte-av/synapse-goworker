@@ -21,7 +21,7 @@ func SetCORS(h http.Header) {
 	h.Set("Access-Control-Allow-Origin", "*")
 	h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
 	h.Set("Access-Control-Allow-Headers", "X-Requested-With, Content-Type, Authorization, Date")
-	h.Set("Access-Control-Expose-Headers", "Synapse-Trace-Id, Server")
+	h.Set("Access-Control-Expose-Headers", "Synapse-Trace-Id, Server, Retry-After")
 }
 
 // WithCORS answers preflight requests and adds the CORS headers to everything

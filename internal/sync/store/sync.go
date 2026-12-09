@@ -23,10 +23,13 @@ const fullStateGroupQuery = `
 		SELECT prev_state_group FROM state_group_edges e, sgs s
 		WHERE s.state_group = e.state_group
 	)
+	SELECT * FROM (
 	SELECT DISTINCT ON (type, state_key) type, state_key, event_id
 	  FROM state_groups_state
 	  INNER JOIN sgs USING (state_group)
-	 ORDER BY type, state_key, state_group DESC`
+	 ORDER BY type, state_key, state_group DESC
+	-- v1.167 (#20556): a NULL event_id is a tombstone, the key absent.
+	) nearest WHERE event_id IS NOT NULL`
 
 // lazyStateGroupQuery resolves the state at a group, keeping every type except
 // m.room.member and only the member events for the named users.
@@ -44,11 +47,14 @@ const lazyStateGroupQuery = `
 		SELECT prev_state_group FROM state_group_edges e, sgs s
 		WHERE s.state_group = e.state_group
 	)
+	SELECT * FROM (
 	SELECT DISTINCT ON (type, state_key) type, state_key, event_id
 	  FROM state_groups_state
 	  INNER JOIN sgs USING (state_group)
 	 WHERE type <> 'm.room.member' OR state_key = ANY($2)
-	 ORDER BY type, state_key, state_group DESC`
+	 ORDER BY type, state_key, state_group DESC
+	-- v1.167 (#20556): a NULL event_id is a tombstone, the key absent.
+	) nearest WHERE event_id IS NOT NULL`
 
 // LazyStateForGroup resolves the state at a group for a lazy-loading client:
 // everything except member events, plus the members named.

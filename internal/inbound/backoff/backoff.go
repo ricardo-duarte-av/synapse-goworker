@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ricardo-duarte-av/synapse-goworker/internal/platform/fedclient"
 	"github.com/ricardo-duarte-av/synapse-goworker/internal/platform/synapsecfg"
 )
 
@@ -88,6 +89,11 @@ func (l *Limiter) Do(ctx context.Context, dest string, o Options, send func() (*
 	if l == nil {
 		_, err := send()
 		return err
+	}
+	// _send_request refuses an invalid destination before the limiter
+	// (v1.167, #20560): FederationDeniedError, no backoff recorded.
+	if !fedclient.ValidDestination(dest) {
+		return fmt.Errorf("backoff: %w: invalid destination: %s", fedclient.ErrDenied, dest)
 	}
 	failureTS, lastTS, interval, err := l.r.RetryTimings(ctx, dest)
 	if err != nil {

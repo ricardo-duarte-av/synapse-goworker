@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,14 +132,12 @@ func roomState(r *http.Request, d Deps, verdict clientauth.Verdict, roomID strin
 		return nil, http.StatusInternalServerError, internalError(d, "membership", err), ""
 	}
 	departed := false
-	switch m.Membership {
-	case "join":
-	case "leave":
-		forgot, err := d.Store.DidForget(ctx, verdict.UserID, roomID)
+	if m.Membership == "leave" {
+		var what string
+		departed, what, err = departedMember(ctx, d, verdict.UserID, roomID, m.EventID)
 		if err != nil {
-			return nil, http.StatusInternalServerError, internalError(d, "forgotten", err), ""
+			return nil, http.StatusInternalServerError, internalError(d, what, err), ""
 		}
-		departed = !forgot
 	}
 	// A user who left a world-readable server announcement room keeps
 	// reading it as one who never joined: its current state.
@@ -291,4 +290,23 @@ func handBack(w http.ResponseWriter, r *http.Request, d Deps, ann *server.Annota
 		return
 	}
 	d.Fallback.ServeHTTP(w, r)
+}
+
+// departedMember is check_user_in_room's allow_departed_users branch for a
+// leave: the user may still read the room unless they forgot it or, since
+// v1.167 (#20500), the leave is out of band (they were never in it). On an
+// error, what names the read that failed.
+func departedMember(ctx context.Context, d Deps, userID, roomID, leaveID string) (bool, string, error) {
+	forgot, err := d.Store.DidForget(ctx, userID, roomID)
+	if err != nil {
+		return false, "forgotten", err
+	}
+	if forgot {
+		return false, "", nil
+	}
+	oob, err := d.Store.OutOfBandLeave(ctx, leaveID)
+	if err != nil {
+		return false, "out-of-band leave", err
+	}
+	return !oob, "", nil
 }

@@ -3,6 +3,7 @@ package slidingsync
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 
 	"github.com/tidwall/gjson"
 
@@ -82,6 +83,24 @@ type RoomResult struct {
 	// counts cannot be computed correctly server-side for encrypted rooms.
 	NotificationCount int
 	HighlightCount    int
+
+	// Sticky is the room's sticky events for the sticky events extension
+	// (MSC4480), nil when the room is not in its scope. They are not part
+	// of the room's entry and do not make it news (RoomResult.__bool__):
+	// the extension takes them from here whether the room is sent or not.
+	Sticky *StickyRoom
+}
+
+// StickyRoom is one room's sticky events, as visible to the user, in
+// sticky stream order, and how far the room was read, which Build records
+// in the connection's sticky_events state in room order.
+type StickyRoom struct {
+	Events        []store.TimelineEvent
+	Memberships   []string
+	AdminMetadata bool
+	// Partial says the limit was hit: the room resumes from ReadTo.
+	Partial bool
+	ReadTo  string
 }
 
 // Hero is a member used to name a room that has no name of its own.
@@ -113,6 +132,10 @@ type RoomDataRequest struct {
 	NewlyJoined bool
 	NewlyLeft   bool
 	IsDM        bool
+
+	// StickyLimit is the sticky events extension's limit, which applies per
+	// room since Synapse 1.167; used only when Config.StickyEvents is set.
+	StickyLimit int
 
 	// NowMS is the wall clock the response is built against, so `unsigned.age`
 	// is computed once per request rather than drifting between rooms.
@@ -196,6 +219,15 @@ func GetRoomData(ctx context.Context, d Deps, req RoomDataRequest) (*RoomResult,
 	res.PrevBatch = prevBatch
 	res.NumLive = numLive
 	res.UnstableExpandedTimeline = ignoreTimelineBound
+
+	// The sticky events, alongside the timeline: their senders count as
+	// timeline senders when lazy-loading members (MSC4480).
+	if req.Config.StickyEvents {
+		res.Sticky, err = d.stickyEventsForRoom(ctx, req, initial)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	// An invited or knocked room has no timeline and no state we can resolve --
 	// the user is not in it. The stripped state on their own membership event is
@@ -649,3 +681,84 @@ func stripEvent(raw []byte) json.RawMessage {
 	}
 	return encoded
 }
+
+// stickyEventsForRoom is _get_sticky_events_for_room (Synapse 1.167,
+// #20376): the room's unexpired sticky events from the start of the stream
+// when it is sent from scratch, otherwise from where its sticky status says
+// (the request's pos when LIVE, the recorded position when PREVIOUSLY,
+// the start when NEVER), at most the extension's limit (capped at 100) for
+// this room, filtered for the user. A room that hit the limit resumes from
+// where the read stopped.
+func (d Deps) stickyEventsForRoom(ctx context.Context, req RoomDataRequest, initial bool) (*StickyRoom, error) {
+	ids, out, err := d.readStickyRoom(ctx, req, initial)
+	if err != nil || len(ids) == 0 {
+		return out, err
+	}
+
+	events, err := d.Store.EventsByID(ctx, ids, req.Room.RoomVersion)
+	if err != nil {
+		return nil, err
+	}
+	loaded := make([]store.TimelineEvent, 0, len(ids))
+	for _, id := range ids {
+		ev, ok := events[id]
+		if !ok {
+			// The sticky row outlived its event, which a purge can do.
+			continue
+		}
+		loaded = append(loaded, store.TimelineEvent{
+			Stored: ev.Stored, Sender: ev.Sender, StateKey: ev.StateKey,
+		})
+	}
+	// The ordinary visibility filter, which since Synapse v1.164 exempts a
+	// still-sticky event from history visibility itself (#20295): "Any
+	// joined user is authorised to see sticky events for the duration they
+	// remain sticky." It also works out the caller's membership at each
+	// event, which MSC4115 puts in `unsigned`. get_events_as_list without
+	// prev content: what a cached copy carries.
+	for i := range loaded {
+		d.Store.AttachCachedPrevContent(&loaded[i].Stored)
+	}
+	filtered, err := eventfilter.ForClient(ctx, d.Store, req.RoomID, req.UserID,
+		loaded, false, req.NowMS, d.MSC4354Enabled, nil)
+	if err != nil {
+		return nil, err
+	}
+	out.Events, out.Memberships, out.AdminMetadata = filtered.Events, filtered.Memberships, filtered.AdminMetadata
+	if out.Events == nil {
+		out.Events = []store.TimelineEvent{}
+	}
+	return out, nil
+}
+
+// readStickyRoom is the selection half of stickyEventsForRoom: the event
+// IDs read, and the room's progress.
+func (d Deps) readStickyRoom(ctx context.Context, req RoomDataRequest, initial bool) ([]string, *StickyRoom, error) {
+	from := int64(0) // StreamToken.START
+	if !initial && req.From != nil {
+		switch status := req.Previous.StickyEvents.HaveSentRoom(req.RoomID); status.Status {
+		case slidingstore.FlagLive:
+			from = req.From.StickyEvents
+		case slidingstore.FlagPreviously:
+			// A position we did not write starts the room over, which
+			// re-sends rather than skips.
+			if p, err := stickyPosition(status.LastToken); err == nil {
+				from = p
+			}
+		}
+	}
+	limit := min(req.StickyLimit, stickyMaxEventsPerRoom)
+	readTo, rows, err := d.Store.StickyEvents(ctx, []string{req.RoomID}, from, req.To.StickyEvents, req.NowMS, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	ids := rows[req.RoomID]
+	out := &StickyRoom{Events: []store.TimelineEvent{}}
+	if len(ids) >= limit {
+		out.Partial, out.ReadTo = true, strconv.FormatInt(readTo, 10)
+	}
+	return ids, out, nil
+}
+
+// stickyMaxEventsPerRoom is StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC.
+const stickyMaxEventsPerRoom = 100

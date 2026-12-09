@@ -42,7 +42,9 @@ func deviceQuery(hs *synapsecfg.Config, limiter *backoff.Limiter) (devicelists.Q
 	}
 	whitelist := hs.DomainWhitelist
 	return func(ctx context.Context, dest, userID string) (json.RawMessage, error) {
-		if whitelist != nil && !whitelist[dest] {
+		// _send_request: an invalid destination (v1.167) and one outside the
+		// whitelist are both FederationDeniedError.
+		if !fedclient.ValidDestination(dest) || whitelist != nil && !whitelist[dest] {
 			return nil, devicelists.ErrFederationDenied
 		}
 		var out json.RawMessage

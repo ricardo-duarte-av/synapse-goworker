@@ -812,6 +812,13 @@ func (d *Destination) scheduleFlushLocked(wait time.Duration) {
 // a 429 that is never retried until the next event arrives leaves units queued
 // for an unbounded time on a quiet destination.
 func (d *Destination) reportOutcome(err error) (time.Duration, bool) {
+	if err != nil && sink.Denied(err) {
+		// FederationDeniedError: logged, not a failure, no backoff
+		// (per_destination_queue.py). The units stay queued, as Synapse's
+		// stay in memory, and the next wake meets the same refusal.
+		d.log.Info().Err(err).Msg("destination denied")
+		return 0, false
+	}
 	if err != nil {
 		if after, limited := sink.IsRateLimited(err); limited {
 			var wait time.Duration

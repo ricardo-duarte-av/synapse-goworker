@@ -98,17 +98,20 @@ const stateGroupFilteredQuery = `
 		SELECT prev_state_group FROM state_group_edges e, sgs s
 		WHERE s.state_group = e.state_group
 	)
+	SELECT * FROM (
 	SELECT DISTINCT ON (sgs2.type, sgs2.state_key)
 	       sgs2.type, sgs2.state_key, sgs2.event_id,
-	       COALESCE(m.membership, ''),
+	       COALESCE(m.membership, '') AS membership,
 	       COALESCE(CASE WHEN sgs2.type = 'm.room.history_visibility'
-	            THEN ej.json::jsonb -> 'content' ->> 'history_visibility' END, '')
+	            THEN ej.json::jsonb -> 'content' ->> 'history_visibility' END, '') AS history_visibility
 	  FROM state_groups_state sgs2
 	  INNER JOIN sgs USING (state_group)
 	  LEFT JOIN room_memberships m ON m.event_id = sgs2.event_id
 	  LEFT JOIN event_json ej ON ej.event_id = sgs2.event_id
 	 WHERE (sgs2.type, sgs2.state_key) IN (SELECT * FROM unnest($2::text[], $3::text[]))
-	 ORDER BY sgs2.type, sgs2.state_key, sgs2.state_group DESC`
+	 ORDER BY sgs2.type, sgs2.state_key, sgs2.state_group DESC
+	-- v1.167 (#20556): a NULL event_id is a tombstone, the key absent.
+	) nearest WHERE event_id IS NOT NULL`
 
 // FilteredStateForGroup resolves the state at a group for the given keys only.
 //
@@ -214,18 +217,21 @@ const stateGroupTypeFilteredQuery = `
 		SELECT prev_state_group FROM state_group_edges e, sgs s
 		WHERE s.state_group = e.state_group
 	)
+	SELECT * FROM (
 	SELECT DISTINCT ON (sgs2.type, sgs2.state_key)
 	       sgs2.type, sgs2.state_key, sgs2.event_id,
-	       COALESCE(m.membership, ''),
+	       COALESCE(m.membership, '') AS membership,
 	       COALESCE(CASE WHEN sgs2.type = 'm.room.history_visibility'
-	            THEN ej.json::jsonb -> 'content' ->> 'history_visibility' END, '')
+	            THEN ej.json::jsonb -> 'content' ->> 'history_visibility' END, '') AS history_visibility
 	  FROM state_groups_state sgs2
 	  INNER JOIN sgs USING (state_group)
 	  LEFT JOIN room_memberships m ON m.event_id = sgs2.event_id
 	  LEFT JOIN event_json ej ON ej.event_id = sgs2.event_id
 	 WHERE (sgs2.type, sgs2.state_key) IN (SELECT * FROM unnest($2::text[], $3::text[]))
 	    OR sgs2.type = ANY($4::text[])
-	 ORDER BY sgs2.type, sgs2.state_key, sgs2.state_group DESC`
+	 ORDER BY sgs2.type, sgs2.state_key, sgs2.state_group DESC
+	-- v1.167 (#20556): a NULL event_id is a tombstone, the key absent.
+	) nearest WHERE event_id IS NOT NULL`
 
 // StateForGroupWithWildcards resolves state at a group for named keys plus
 // every key of the given types.

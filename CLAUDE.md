@@ -22,7 +22,11 @@ The approved plan is in
   1.165.0 (the decisions are in synapse-watch.yaml): from then on
   goworker answers as 1.166.0 does (lazy members per response, profile
   updates, device_lists.changed, invite rules), so upgrade the hosts with
-  it. Check the deployed version with `docker exec <synapse container> python -c 'import synapse;
+  it. Reviewed to v1.167.0 on 2026-12-09 while both still ran 1.166.0
+  (issue #10; the decisions are in synapse-watch.yaml): goworker answers
+  as 1.167.0 does (sticky events per room in sliding sync, out-of-band
+  leaves, state-group tombstones), so upgrade the hosts with it. Check the
+  deployed version with `docker exec <synapse container> python -c 'import synapse;
   print(synapse.__version__)'` and diff the tags for what you port.
   `synapse-watch.yaml` says which Synapse paths each part mirrors, the tag
   each was last reviewed against, and the Synapse PRs `handled` past it.
@@ -450,6 +454,18 @@ Still per component, on purpose:
   400 on clients' first `/sync` after each Synapse restart (the user
   filter). The five readers are hex-encoded in SQL; a new one must be too
   (`pdustore/bytea_test.go`).
+- **A NULL `state_groups_state.event_id` is a tombstone** (Synapse 1.167,
+  #20556): the key is absent from that group on. A reader taking the
+  nearest row per key with DISTINCT ON must drop it after choosing
+  (`) nearest WHERE event_id IS NOT NULL`), not before, or an older value
+  shows through; a delta holding one is no delta (Synapse's (None, None)).
+  sync, pdustore and fedread each hold it in a `tombstone_test.go`; a new
+  reader needs the same (the sender's joins on room_memberships drop it).
+- **Invalid federation destinations are refused before any request**
+  (1.167, #20560): `fedclient.ValidDestination`, checked in `Restricted`
+  (every federation client), inbound's backoff and device-list resyncs.
+  The sender treats `fedclient.ErrDenied` as no outcome at all: no
+  backoff, nothing written to `destinations`.
 - **Bound caches by size, never by count of things of unknown size.** A big
   room's state is 150k entries (31 MB as a Go map).
 - **Never name a metric label `instance` or `job`.**

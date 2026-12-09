@@ -44,7 +44,23 @@
 # - dismissed: 20436 (the state-DAG walk is main's; elsewhere an unused
 #   parameter), 20282 (media), 20402 (logging), 20490 (a docs note), 20495
 #   (planner statistics, which our device-list queries share).
-reviewed: v1.166.0
+# v1.167.0 (2026-12-09), ahead of both hosts (still 1.166.0; issue #10):
+# - ported: 20376 (sliding sync's sticky events fetched per room, the limit
+#   per room, rooms in scope sent for their sticky events alone, their
+#   senders lazy-loaded; rooms with nothing to say left out of `rooms`),
+#   20453 (an out-of-band leave is an archived room's timeline in an
+#   initial sync, which is always limited), 20500 (an out-of-band leave is
+#   not a departure: state, /messages, room initialSync; the last now hands
+#   back to main whatever it does not serve as a member), 20548 (Retry-After
+#   exposed by CORS), 20556 (a NULL event_id in state_groups_state is a
+#   tombstone: every reader skips it, and a delta holding one is no delta),
+#   20558 (prevent_room_encryption_setup in the creator), 20560 (invalid
+#   destinations refused before any request, with no backoff);
+# - dismissed: 20501 (/forget is main's), 20569 (/versions and the LiveKit
+#   endpoints are main's), 20579 (no behaviour change in the to-device
+#   inbox write), 20512 (Synapse's cache-resize bookkeeping), 19997 (the
+#   experimental Rust Postgres backend), 20426 (SQLite).
+reviewed: v1.167.0
 
 # Ported or dismissed past a component's reviewed tag:
 handled: []
@@ -101,6 +117,7 @@ components:
       - synapse/storage/databases/main/events_worker.py
       - synapse/storage/databases/main/registration.py
       - synapse/types/__init__.py
+      - synapse/storage/databases/state/
       - synapse/util/stringutils.py
       - rust/src/events/
       - rust/src/push/
@@ -153,6 +170,7 @@ components:
       - synapse/storage/databases/main/tags.py
       - synapse/storage/databases/main/transactions.py
       - synapse/streams/config.py
+      - synapse/storage/databases/state/
       - synapse/streams/events.py
       - synapse/util/retryutils.py
       - synapse/types/handlers/sliding_sync.py
@@ -340,6 +358,7 @@ components:
       - synapse/handlers/device.py
       - synapse/handlers/e2e_keys.py
       - synapse/storage/databases/main/end_to_end_keys.py
+      - synapse/storage/databases/state/
 
   sender:
     code: internal/sender

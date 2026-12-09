@@ -262,7 +262,7 @@ func memberIsJoined(ev store.StateEvent) bool {
 // `if room.unread_thread_notifications:` gives, and mirrored under the MSC3773
 // name when that flag is on -- both keys, not one or the other.
 func applyUnreadCounts(entry map[string]any, notifs store.RoomNotifCounts,
-	f *filter.Collection, msc3773 bool) {
+	f *filter.Collection, msc3773, msc2654 bool) {
 
 	counts := notifs.Main
 	if !f.UnreadThreadNotifications() {
@@ -272,10 +272,12 @@ func applyUnreadCounts(entry map[string]any, notifs store.RoomNotifCounts,
 		"notification_count": counts.NotifyCount,
 		"highlight_count":    counts.HighlightCount,
 	}
-	// MSC2654, enabled on this deployment. Note it carries the `unread` count,
-	// which is a different number from the notification count: a muted room
-	// accumulates unread events and no notifications.
-	entry["org.matrix.msc2654.unread_count"] = counts.UnreadCount
+	// MSC2654, while msc2654_enabled (on both hosts). Note it carries the
+	// `unread` count, which is a different number from the notification
+	// count: a muted room accumulates unread events and no notifications.
+	if msc2654 {
+		entry["org.matrix.msc2654.unread_count"] = counts.UnreadCount
+	}
 
 	if !f.UnreadThreadNotifications() || len(notifs.Threads) == 0 {
 		return

@@ -176,6 +176,12 @@ func (m *RoomStatusMap) Len() int { return len(m.All()) }
 type RoomSyncConfig struct {
 	TimelineLimit int
 	RequiredState map[string]map[string]bool
+	// StickyEvents is RoomSyncConfig.sticky_events (Synapse 1.167, #20376):
+	// the room is in scope for the sticky events extension in this request
+	// and the user is joined to it, so its sticky events are fetched with
+	// it. It says what the request asks for, not what the client holds, so
+	// it is never persisted nor compared (requests_more_than).
+	StickyEvents bool
 }
 
 // EncodeRequiredState serialises a required-state map the way it is stored: a

@@ -61,10 +61,13 @@ const stateGroupQuery = `
 		SELECT prev_state_group FROM state_group_edges e, sgs s
 		WHERE s.state_group = e.state_group
 	)
+	SELECT * FROM (
 	SELECT DISTINCT ON (type, state_key) type, state_key, event_id
 	FROM state_groups_state
 	INNER JOIN sgs USING (state_group)
-	ORDER BY type, state_key, state_group DESC`
+	ORDER BY type, state_key, state_group DESC
+	-- v1.167 (#20556): a NULL event_id is a tombstone, the key absent.
+	) nearest WHERE event_id IS NOT NULL`
 
 // GetStateForGroup resolves the full state map at a state group.
 //
@@ -133,11 +136,14 @@ const stateGroupFilteredQuery = `
 		SELECT prev_state_group FROM state_group_edges e, sgs s
 		WHERE s.state_group = e.state_group
 	)
+	SELECT * FROM (
 	SELECT DISTINCT ON (type, state_key) type, state_key, event_id
 	FROM state_groups_state
 	INNER JOIN sgs USING (state_group)
 	WHERE type = ANY($2)
-	ORDER BY type, state_key, state_group DESC`
+	ORDER BY type, state_key, state_group DESC
+	-- v1.167 (#20556): a NULL event_id is a tombstone, the key absent.
+	) nearest WHERE event_id IS NOT NULL`
 
 // GetFilteredStateForGroup resolves the state at a group for the given event
 // types only.
@@ -272,11 +278,14 @@ const stateGroupMemberQuery = `
 		SELECT prev_state_group FROM state_group_edges e, sgs s
 		WHERE s.state_group = e.state_group
 	)
+	SELECT * FROM (
 	SELECT DISTINCT ON (type, state_key) type, state_key, event_id
 	FROM state_groups_state
 	INNER JOIN sgs USING (state_group)
 	WHERE type = 'm.room.member' AND state_key LIKE $2
-	ORDER BY type, state_key, state_group DESC`
+	ORDER BY type, state_key, state_group DESC
+	-- v1.167 (#20556): a NULL event_id is a tombstone, the key absent.
+	) nearest WHERE event_id IS NOT NULL`
 
 // GetServerMembershipStateForGroup resolves membership state at a group for
 // users on one server.

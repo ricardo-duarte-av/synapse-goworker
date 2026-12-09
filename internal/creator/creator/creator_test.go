@@ -759,6 +759,29 @@ func TestStateFallbacks(t *testing.T) {
 	}
 }
 
+// v1.167 (#20558): prevent_room_encryption_setup refuses m.room.encryption
+// from validate_new, and nothing is written.
+func TestPreventRoomEncryptionSetup(t *testing.T) {
+	h := newHarness(t)
+	h.c.o.PreventRoomEncryptionSetup = true
+	rec, out := h.put(t, stateReq("m.room.encryption", ""), "/state/m.room.encryption/", `{"algorithm":"m.megolm.v1.aes-sha2"}`)
+	if stopped(out) != "refused:encryption_prevented" || rec.Code != http.StatusForbidden {
+		t.Fatalf("%+v %d %s", out, rec.Code, rec.Body)
+	}
+	if want := `{"errcode":"M_FORBIDDEN","error":"Enabling end-to-end encryption is not allowed on this homeserver"}`; rec.Body.String() != want {
+		t.Errorf("body %s, want %s", rec.Body, want)
+	}
+	if len(h.w.calls) != 0 {
+		t.Errorf("wrote %v", h.w.calls)
+	}
+
+	h = newHarness(t)
+	_, out = h.put(t, stateReq("m.room.encryption", ""), "/state/m.room.encryption/", `{"algorithm":"m.megolm.v1.aes-sha2"}`)
+	if stopped(out) == "refused:encryption_prevented" {
+		t.Errorf("refused without the option: %+v", out)
+	}
+}
+
 func redactReq(target, txn string) route.Request {
 	return route.Request{Endpoint: route.Redact, Write: true, Room: room, Action: target, TxnID: txn}
 }

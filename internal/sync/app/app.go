@@ -222,6 +222,7 @@ func New(ctx context.Context, cfg Settings) (*Sync, error) {
 		ProfileUpdatesInSync: cfg.Synapse.Current().IncludeProfileUpdatesInSync,
 		ProfileFieldsSent:    lazyload.New(lazyload.DefaultMaxPerDevice, lazyload.DefaultTTL),
 		MSC3773Enabled:       flag("msc3773_enabled", false),
+		MSC2654Enabled:       flag("msc2654_enabled", false),
 		MSC3874Enabled:       flag("msc3874_enabled", false),
 		FilterTimelineLimit:  cfg.Sync.TimelineLimitCap(),
 		Replication:          s.sub,

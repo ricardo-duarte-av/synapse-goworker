@@ -79,6 +79,12 @@ func profileUserIDs(ctx context.Context, d Deps, in extensionInputs) (all, lazy 
 				lazy[s] = true
 			}
 		}
+		// Sticky event senders count as timeline senders (MSC4480, 1.167).
+		if res.Sticky != nil {
+			for _, ev := range res.Sticky.Events {
+				lazy[ev.Sender] = true
+			}
+		}
 		for _, ev := range res.RequiredState {
 			if gjson.GetBytes(ev, "type").Str == "m.room.member" {
 				lazy[gjson.GetBytes(ev, "state_key").Str] = true

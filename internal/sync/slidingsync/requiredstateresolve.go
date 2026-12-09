@@ -51,7 +51,7 @@ type requiredStatePlan struct {
 func planRequiredState(
 	userID string, cfg slidingstore.RoomSyncConfig,
 	timeline []store.TimelineEvent, deltas map[store.StateKey]string,
-	limited, initial bool,
+	limited, initial bool, stickySenders []string,
 ) requiredStatePlan {
 
 	p := requiredStatePlan{
@@ -81,6 +81,11 @@ func planRequiredState(
 					if e.Type == memberEventType && e.IsState {
 						p.lazyUserIDs[e.StateKey] = true
 					}
+				}
+				// Sticky event senders count as timeline senders too
+				// (MSC4480, Synapse 1.167).
+				for _, s := range stickySenders {
+					p.lazyUserIDs[s] = true
 				}
 				if limited || initial {
 					// A gapped timeline: only the people in it are needed.
@@ -163,7 +168,13 @@ func (d Deps) resolveRequiredState(
 		return nil
 	}
 
-	plan := planRequiredState(req.UserID, req.Config, timeline.events, deltas, limited, initial)
+	var stickySenders []string
+	if res.Sticky != nil {
+		for _, e := range res.Sticky.Events {
+			stickySenders = append(stickySenders, e.Sender)
+		}
+	}
+	plan := planRequiredState(req.UserID, req.Config, timeline.events, deltas, limited, initial, stickySenders)
 
 	// The metadata the response needs regardless of what was asked for: the
 	// heroes' memberships, and the avatar when it may have changed.

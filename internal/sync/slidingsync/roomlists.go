@@ -334,6 +334,7 @@ func ComputeRoomLists(
 		return nil, err
 	}
 	isLocal := IsLocalUser(d.ServerName)
+	sticky := stickyEventsScopeOf(d, req)
 
 	for listKey, list := range req.Lists {
 		filtered := rooms
@@ -349,6 +350,7 @@ func ComputeRoomLists(
 		// Built once per list rather than once per room: normalising
 		// required_state is not free and every room in a list shares it.
 		listConfig := NewRoomSyncConfig(list.CommonRoomParameters)
+		listConfig.StickyEvents = sticky.includesList(listKey)
 
 		// A partially stated room is hidden only if THIS list's required_state
 		// cannot be satisfied from partial state -- which means asking for a
@@ -387,7 +389,13 @@ func ComputeRoomLists(
 		}
 		for _, op := range ops {
 			for _, roomID := range op.RoomIDs {
-				out.addRelevant(roomID, listConfig)
+				cfg := listConfig
+				// Sticky events are only fetched for rooms the user is
+				// joined to.
+				if cfg.StickyEvents && filtered[roomID].Membership != "join" {
+					cfg.StickyEvents = false
+				}
+				out.addRelevant(roomID, cfg)
 			}
 		}
 		out.Lists[listKey] = ListResult{Count: len(filtered), Ops: ops}
@@ -421,6 +429,7 @@ func ComputeRoomLists(
 			continue
 		}
 		subConfig := NewRoomSyncConfig(sub.CommonRoomParameters)
+		subConfig.StickyEvents = sticky.includesRoom(roomID) && rooms[roomID].Membership == "join"
 		mustAwait, err := MustAwaitFullStateChecked(subConfig, isLocal)
 		if err != nil {
 			return nil, err
@@ -434,6 +443,33 @@ func ComputeRoomLists(
 
 	return out, nil
 }
+
+// stickyEventsScope is _StickyEventsScope (Synapse 1.167, #20376): the
+// lists and room subscriptions the sticky events extension names, empty
+// when it is off, disabled, or asks for no events (a `limit` of 0, so its
+// rooms count as out of scope and what they miss is kept track of).
+type stickyEventsScope struct{ lists, rooms map[string]bool }
+
+func stickyEventsScopeOf(d Deps, req *Request) stickyEventsScope {
+	if !d.MSC4354Enabled || req.Extensions == nil {
+		return stickyEventsScope{}
+	}
+	e := req.Extensions.StickyEvents
+	if e == nil || !e.Enabled || e.Limit <= 0 {
+		return stickyEventsScope{}
+	}
+	s := stickyEventsScope{lists: map[string]bool{}, rooms: map[string]bool{}}
+	for _, l := range e.Lists {
+		s.lists[l] = true
+	}
+	for _, r := range e.Rooms {
+		s.rooms[r] = true
+	}
+	return s
+}
+
+func (s stickyEventsScope) includesList(key string) bool { return s.lists[Wildcard] || s.lists[key] }
+func (s stickyEventsScope) includesRoom(id string) bool  { return s.rooms[Wildcard] || s.rooms[id] }
 
 // addRelevant records a room and the config it was asked for, taking the union
 // when several lists name the same room. Sending the intersection would let one
@@ -721,7 +757,7 @@ func filterRoomsToSend(
 	relevant map[string]slidingstore.RoomSyncConfig,
 	meta map[string]store.SlidingJoinedRoom,
 	prev *slidingstore.PerConnectionState,
-	from *streamtoken.Token, nowMS int64,
+	from *streamtoken.Token, now streamtoken.Token, nowMS int64,
 ) (map[string]slidingstore.RoomSyncConfig, error) {
 
 	// An initial request has nothing to compare against.
@@ -777,6 +813,33 @@ func filterRoomsToSend(
 
 	for _, roomID := range updated {
 		should[roomID] = true
+	}
+
+	// Rooms in scope for the sticky events extension can have sticky events
+	// to send with nothing new in the room: just come into scope, or cut
+	// off by the limit last time (Synapse 1.167, #20376). A LIVE room is
+	// asked about on the sticky events stream itself, whose position can
+	// differ from the room stream's.
+	var liveSticky []string
+	for _, roomID := range roomIDs {
+		if !relevant[roomID].StickyEvents || should[roomID] {
+			continue
+		}
+		switch prev.StickyEvents.HaveSentRoom(roomID).Status {
+		case slidingstore.FlagLive:
+			liveSticky = append(liveSticky, roomID)
+		default:
+			should[roomID] = true
+		}
+	}
+	if len(liveSticky) > 0 {
+		changed, err := d.Store.StickyRoomsBetween(ctx, liveSticky, from.StickyEvents, now.StickyEvents)
+		if err != nil {
+			return nil, err
+		}
+		for roomID := range changed {
+			should[roomID] = true
+		}
 	}
 
 	out := make(map[string]slidingstore.RoomSyncConfig, len(should))

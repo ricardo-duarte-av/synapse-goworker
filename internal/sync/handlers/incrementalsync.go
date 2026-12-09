@@ -830,7 +830,7 @@ func incrementalRoomEntry(ctx context.Context, d Deps, room store.RoomForUser, u
 	sinceKey := since.Room
 
 	messages, memberships, prevBatch, limited, err := loadFilteredRecents(ctx, d, room, userID,
-		now, upto, &sinceKey, raw, true, false, timeNow, f, gaps)
+		now, upto, &sinceKey, raw, true, false, false, timeNow, f, gaps)
 	if err != nil {
 		return nil, err
 	}
@@ -1047,7 +1047,7 @@ func incrementalRoomEntry(ctx context.Context, d Deps, room store.RoomForUser, u
 		"ephemeral":                      map[string]any{"events": ephemeral},
 		"summary":                        summaryValue,
 	}
-	applyUnreadCounts(entry, unread, f, d.MSC3773Enabled)
+	applyUnreadCounts(entry, unread, f, d.MSC3773Enabled, d.MSC2654Enabled)
 	if stickyBlock != nil {
 		entry["msc4354_sticky"] = stickyBlock
 	}
@@ -1536,7 +1536,7 @@ func archivedRoomEntry(ctx context.Context, d Deps, roomID, userID, deviceID str
 	// is the whole timeline and there is nothing to paginate.
 	sinceKey := since.Room
 	messages, memberships, prevBatch, limited, err := loadFilteredRecents(ctx, d, room, userID,
-		now, endToken, &sinceKey, raw, hasPotential, false, timeNow, f, nil)
+		now, endToken, &sinceKey, raw, hasPotential, false, false, timeNow, f, nil)
 	if err != nil {
 		return nil, err
 	}

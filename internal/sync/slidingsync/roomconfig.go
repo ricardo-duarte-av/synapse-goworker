@@ -91,6 +91,7 @@ func CombineRoomSyncConfig(a, b slidingstore.RoomSyncConfig) slidingstore.RoomSy
 			return slidingstore.RoomSyncConfig{
 				TimelineLimit: timelineLimit,
 				RequiredState: map[string]map[string]bool{Wildcard: {Wildcard: true}},
+				StickyEvents:  a.StickyEvents || b.StickyEvents,
 			}
 		}
 		for stateKey := range keys {
@@ -111,7 +112,8 @@ func CombineRoomSyncConfig(a, b slidingstore.RoomSyncConfig) slidingstore.RoomSy
 		}
 	}
 
-	return slidingstore.RoomSyncConfig{TimelineLimit: timelineLimit, RequiredState: required}
+	return slidingstore.RoomSyncConfig{TimelineLimit: timelineLimit, RequiredState: required,
+		StickyEvents: a.StickyEvents || b.StickyEvents}
 }
 
 // dropStateKey removes one state key from every type, leaving no empty types

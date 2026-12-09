@@ -159,7 +159,7 @@ func Build(ctx context.Context, d Deps, req BuildRequest) (*Response, error) {
 	// Narrow to the rooms the client actually needs. Without this every
 	// response re-sends every room in the window, which is the difference
 	// between a sliding sync and a very expensive /sync.
-	toSend, err := filterRoomsToSend(ctx, d, lists.Relevant, meta, prev, req.From, req.NowMS)
+	toSend, err := filterRoomsToSend(ctx, d, lists.Relevant, meta, prev, req.From, req.Now, req.NowMS)
 	if err != nil {
 		return nil, err
 	}
@@ -168,6 +168,11 @@ func Build(ctx context.Context, d Deps, req BuildRequest) (*Response, error) {
 		roomIDs = append(roomIDs, roomID)
 	}
 	sort.Strings(roomIDs)
+
+	stickyLimit := 0
+	if req.Request.Extensions != nil && req.Request.Extensions.StickyEvents != nil {
+		stickyLimit = req.Request.Extensions.StickyEvents.Limit
+	}
 
 	results := make([]*RoomResult, len(roomIDs))
 	states := make([]*slidingstore.PerConnectionState, len(roomIDs))
@@ -199,6 +204,7 @@ func Build(ctx context.Context, d Deps, req BuildRequest) (*Response, error) {
 				NewlyJoined: lists.NewlyJoined[roomID],
 				NewlyLeft:   lists.NewlyLeft[roomID],
 				IsDM:        lists.DMRooms[roomID],
+				StickyLimit: stickyLimit,
 			})
 			if err != nil {
 				return err
@@ -218,12 +224,23 @@ func Build(ctx context.Context, d Deps, req BuildRequest) (*Response, error) {
 		if results[i] == nil {
 			continue
 		}
-		rooms[roomID] = renderRoom(results[i])
+		// Every room fetched is recorded as sent, but only one with
+		// something to say is in `rooms` (encode_rooms skips a falsy
+		// RoomResult, Synapse 1.167): rooms in scope for sticky events are
+		// fetched with no update of their own.
 		if roomIsNews(results[i]) {
+			rooms[roomID] = renderRoom(results[i])
 			anyRoomIsNews = true
 		}
 		sent = append(sent, roomID)
 		mergeRoomState(next, roomID, states[i])
+		if s := results[i].Sticky; s != nil {
+			if s.Partial {
+				next.StickyEvents.RecordPartiallySentRooms([]string{roomID}, s.ReadTo)
+			} else {
+				next.StickyEvents.RecordSentRooms([]string{roomID})
+			}
+		}
 	}
 	next.Rooms.RecordSentRooms(sent)
 

@@ -60,7 +60,7 @@ func TestUnimplementedEndpointIsNotRegistered(t *testing.T) {
 //	access-control-allow-origin: *
 //	access-control-allow-methods: GET, HEAD, POST, PUT, DELETE, OPTIONS
 //	access-control-allow-headers: X-Requested-With, Content-Type, Authorization, Date
-//	access-control-expose-headers: Synapse-Trace-Id, Server
+//	access-control-expose-headers: Synapse-Trace-Id, Server, Retry-After
 //
 // Element sends a preflight before every /sync; once our router answered 404
 // to it because only GET was registered, and the browser then refused to
@@ -86,7 +86,7 @@ func TestPreflightIsAnswered(t *testing.T) {
 			"Access-Control-Allow-Origin":   "*",
 			"Access-Control-Allow-Methods":  "GET, HEAD, POST, PUT, DELETE, OPTIONS",
 			"Access-Control-Allow-Headers":  "X-Requested-With, Content-Type, Authorization, Date",
-			"Access-Control-Expose-Headers": "Synapse-Trace-Id, Server",
+			"Access-Control-Expose-Headers": "Synapse-Trace-Id, Server, Retry-After",
 		} {
 			if got := rec.Header().Get(header); got != want {
 				t.Errorf("OPTIONS %s: %s = %q, want %q", path, header, got, want)

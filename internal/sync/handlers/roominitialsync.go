@@ -49,6 +49,9 @@ type Deps struct {
 	PushRuleFeatures pushrules.Features
 	// MSC3773Enabled and MSC3874Enabled change only how a filter is read.
 	MSC3773Enabled bool
+	// MSC2654Enabled is msc2654_enabled: /sync's rooms carry
+	// org.matrix.msc2654.unread_count.
+	MSC2654Enabled bool
 	MSC3874Enabled bool
 	// FilterTimelineLimit caps an inline filter's timeline limit. -1 disables
 	// the cap; Synapse's default is 100.
@@ -130,13 +133,13 @@ func RoomInitialSync(d Deps) http.Handler {
 		roomID := r.PathValue("roomId")
 		limit := intParam(r, "limit", defaultPaginationLimit)
 
-		body, status, mxErr := roomInitialSync(r, d, verdict, roomID, limit)
+		body, status, mxErr, back := roomInitialSync(r, d, verdict, roomID, limit)
 		if mxErr != nil {
 			refuse(w, ann, status, *mxErr)
 			return
 		}
-		if body == nil {
-			handBack(w, r, d, ann, "server_announcements")
+		if back != "" {
+			handBack(w, r, d, ann, back)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -145,59 +148,44 @@ func RoomInitialSync(d Deps) http.Handler {
 }
 
 func roomInitialSync(r *http.Request, d Deps, verdict clientauth.Verdict, roomID string, limit int) (
-	[]byte, int, *matrixerr.Error) {
+	[]byte, int, *matrixerr.Error, string) {
 
 	ctx := store.WithRequestCache(r.Context())
 	ann := server.Annotate(ctx)
 
 	info, err := d.Store.RoomInfo(ctx, roomID)
 	if errors.Is(err, store.ErrNotFound) {
-		return nil, http.StatusNotFound, &matrixerr.Error{
-			ErrCode: matrixerr.CodeNotFound, Error: "Room not found"}
+		// No user is joined to it: main's, as below.
+		return nil, 0, nil, "not_joined"
 	}
 	if err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "room info", err)
+		return nil, http.StatusInternalServerError, internalError(d, "room info", err), ""
 	}
 	// Synapse checks this before anything else and answers 403.
 	if info.Blocked {
 		return nil, http.StatusForbidden, &matrixerr.Error{
-			ErrCode: matrixerr.CodeForbidden, Error: "This room has been blocked on this server"}
+			ErrCode: matrixerr.CodeForbidden, Error: "This room has been blocked on this server"}, ""
 	}
 
-	membership, err := d.Store.CurrentMembership(ctx, roomID, verdict.UserID)
+	// check_user_in_room_or_world_readable(allow_departed_users=True), as
+	// get_local_current_membership_for_user_in_room reads it. Only a joined
+	// user's snapshot is built here; anyone else's answer is main's: a peek
+	// at a world-readable room, the snapshot at a departed user's leave
+	// (_room_initial_sync_parted), or the 403 for a user who is in neither
+	// -- since v1.167 (#20500) also one whose leave is out of band. A user
+	// not joined to a server announcement room reads it as a peek, also
+	// main's.
+	membership, err := d.Store.LocalMembership(ctx, roomID, verdict.UserID)
 	if err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "membership", err)
+		return nil, http.StatusInternalServerError, internalError(d, "membership", err), ""
 	}
-	// A user not in a server announcement room reads it as a peek, which is
-	// not reproduced here.
 	if membership.Membership != "join" {
-		announce, err := announcementRooms(ctx, d, verdict.UserID)
-		if err != nil {
-			return nil, http.StatusInternalServerError, internalError(d, "announcement rooms", err)
-		}
-		if announce.all[roomID] {
-			return nil, 0, nil
-		}
-	}
-	switch membership.Membership {
-	case "join":
-		// The path implemented below.
-	case "leave":
-		// _room_initial_sync_parted resolves the room state *at the leave
-		// event*, which needs state-group resolution this worker does not have
-		// yet. Refusing is correct: a snapshot built from current state would
-		// show a departed user everything that happened after they left.
-		return nil, http.StatusNotImplemented, &matrixerr.Error{
-			ErrCode: matrixerr.CodeUnknown,
-			Error:   "Snapshots of a room the user has left are not implemented yet"}
-	default:
-		return nil, http.StatusForbidden, &matrixerr.Error{
-			ErrCode: matrixerr.CodeForbidden, Error: "You are not in the room."}
+		return nil, 0, nil, "not_joined"
 	}
 
 	now, mxErr := nowToken(r, d)
 	if mxErr != nil {
-		return nil, http.StatusBadRequest, mxErr
+		return nil, http.StatusBadRequest, mxErr, ""
 	}
 	if ann != nil {
 		ann.NextBatch = now.String()
@@ -205,17 +193,17 @@ func roomInitialSync(r *http.Request, d Deps, verdict clientauth.Verdict, roomID
 
 	timeNow, mxErr := nowMillis(r, d)
 	if mxErr != nil {
-		return nil, http.StatusBadRequest, mxErr
+		return nil, http.StatusBadRequest, mxErr, ""
 	}
 
 	state, err := d.Store.CurrentState(ctx, roomID, info.RoomVersion)
 	if err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "current state", err)
+		return nil, http.StatusInternalServerError, internalError(d, "current state", err), ""
 	}
 
 	messages, start, err := d.Store.RecentEvents(ctx, roomID, info.RoomVersion, limit, now.Room)
 	if err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "recent events", err)
+		return nil, http.StatusInternalServerError, internalError(d, "recent events", err), ""
 	}
 
 	// Visibility before serialisation: nothing that fails this check should be
@@ -224,11 +212,11 @@ func roomInitialSync(r *http.Request, d Deps, verdict clientauth.Verdict, roomID
 	// is_peeking is false: the user is joined, checked above.
 	// get_recent_events_for_room loads with prev content.
 	if err := withPrevContent(ctx, d, messages); err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "prev content", err)
+		return nil, http.StatusInternalServerError, internalError(d, "prev content", err), ""
 	}
 	messages, memberships, err := filterVisible(ctx, d, roomID, verdict.UserID, messages, false, timeNow)
 	if err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "visibility", err)
+		return nil, http.StatusInternalServerError, internalError(d, "visibility", err), ""
 	}
 
 	// Synapse attaches prev_content in the storage layer, before serialisation,
@@ -247,7 +235,7 @@ func roomInitialSync(r *http.Request, d Deps, verdict clientauth.Verdict, roomID
 		prevTargets = append(prevTargets, &messages[i].Stored)
 	}
 	if err := d.Store.AttachPrevContent(ctx, prevTargets); err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "prev content", err)
+		return nil, http.StatusInternalServerError, internalError(d, "prev content", err), ""
 	}
 
 	requester := clientevent.Requester{
@@ -270,7 +258,7 @@ func roomInitialSync(r *http.Request, d Deps, verdict clientauth.Verdict, roomID
 	}
 	redactions, err := d.Store.Redactions(ctx, redactionIDs)
 	if err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "redactions", err)
+		return nil, http.StatusInternalServerError, internalError(d, "redactions", err), ""
 	}
 
 	// Synapse wraps state events with FilteredEvent.state(), whose membership is
@@ -282,11 +270,11 @@ func roomInitialSync(r *http.Request, d Deps, verdict clientauth.Verdict, roomID
 		// What Synapse's cached copy of a state event carries (prevCache).
 		d.Store.AttachCachedPrevContent(&stored)
 		if err := attachRedaction(&stored, redactions, timeNow, cfg); err != nil {
-			return nil, http.StatusInternalServerError, internalError(d, "redaction", err)
+			return nil, http.StatusInternalServerError, internalError(d, "redaction", err), ""
 		}
 		b, err := clientevent.Serialize(stored, timeNow, cfg)
 		if err != nil {
-			return nil, http.StatusInternalServerError, internalError(d, "serialise state", err)
+			return nil, http.StatusInternalServerError, internalError(d, "serialise state", err), ""
 		}
 		stateJSON = append(stateJSON, b)
 	}
@@ -296,23 +284,23 @@ func roomInitialSync(r *http.Request, d Deps, verdict clientauth.Verdict, roomID
 		stored := ev.Stored
 		stored.Membership = memberships[i]
 		if err := attachRedaction(&stored, redactions, timeNow, cfg); err != nil {
-			return nil, http.StatusInternalServerError, internalError(d, "redaction", err)
+			return nil, http.StatusInternalServerError, internalError(d, "redaction", err), ""
 		}
 		b, err := clientevent.Serialize(stored, timeNow, cfg)
 		if err != nil {
-			return nil, http.StatusInternalServerError, internalError(d, "serialise timeline", err)
+			return nil, http.StatusInternalServerError, internalError(d, "serialise timeline", err), ""
 		}
 		chunk = append(chunk, b)
 	}
 
 	receipts, err := roomReceipts(ctx, d, roomID, verdict.UserID, now.Receipt)
 	if err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "receipts", err)
+		return nil, http.StatusInternalServerError, internalError(d, "receipts", err), ""
 	}
 
 	accountData, err := roomAccountData(ctx, d, verdict.UserID, roomID)
 	if err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "account data", err)
+		return nil, http.StatusInternalServerError, internalError(d, "account data", err), ""
 	}
 
 	// Disabled presence is an empty list (get_presence).
@@ -321,7 +309,7 @@ func roomInitialSync(r *http.Request, d Deps, verdict clientauth.Verdict, roomID
 		presence, err = roomPresence(ctx, d, state, timeNow)
 	}
 	if err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "presence", err)
+		return nil, http.StatusInternalServerError, internalError(d, "presence", err), ""
 	}
 
 	resp := map[string]any{
@@ -341,9 +329,9 @@ func roomInitialSync(r *http.Request, d Deps, verdict clientauth.Verdict, roomID
 	}
 	body, err := json.Marshal(resp)
 	if err != nil {
-		return nil, http.StatusInternalServerError, internalError(d, "encode response", err)
+		return nil, http.StatusInternalServerError, internalError(d, "encode response", err), ""
 	}
-	return body, http.StatusOK, nil
+	return body, http.StatusOK, nil, ""
 }
 
 // nowToken returns the token bounding this response, derived from the

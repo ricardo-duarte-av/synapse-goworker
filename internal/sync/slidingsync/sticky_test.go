@@ -123,85 +123,71 @@ func boolSet2(m map[string]slidingstore.HaveSent) map[string]bool {
 	return out
 }
 
-func ids(byRoom map[string][]string) string {
-	var parts []string
-	for _, id := range sortedKeys(boolSet(byRoom)) {
-		parts = append(parts, id+":"+strings.Join(byRoom[id], ","))
+// read is readStickyRoom for one room: the IDs and the progress, as
+// "ids | live" or "ids | previously<token>".
+func read(t *testing.T, d Deps, roomID string, initial bool, from *int64,
+	prev map[string]slidingstore.HaveSent, limit int) string {
+	t.Helper()
+	req := RoomDataRequest{
+		UserID: "@u:x", RoomID: roomID, NowMS: 1000,
+		To:          streamtoken.Token{StickyEvents: 6},
+		Previous:    &slidingstore.PerConnectionState{StickyEvents: slidingstore.NewRoomStatusMap(prev)},
+		StickyLimit: limit,
 	}
-	return strings.Join(parts, " ")
+	if from != nil {
+		req.From = &streamtoken.Token{StickyEvents: *from}
+	}
+	got, room, err := d.readStickyRoom(context.Background(), req, initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress := "live"
+	if room.Partial {
+		progress = "previously" + room.ReadTo
+	}
+	return strings.Join(got, ",") + " | " + progress
 }
 
-// get_sticky_events_extension_response's selection (Synapse 1.165, #20363).
+// _get_sticky_events_for_room's selection (Synapse 1.167, #20376): the
+// limit applies per room, and a room that hits it resumes from where the
+// read stopped.
 func TestStickySelection(t *testing.T) {
 	d := Deps{Store: stickyStore(t), MSC4354Enabled: true}
-	ctx := context.Background()
-	rooms := []string{"!a", "!b", "!c", "!d"}
-	run := func(t *testing.T, in extensionInputs, req *StickyEventsExtension) (string, string) {
-		t.Helper()
-		got, err := selectStickyEvents(ctx, d, in, req, relevantRooms(in, &req.ExtensionScope))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return ids(got), statuses(in)
-	}
-
-	t.Run("initial: every unexpired event, rooms live", func(t *testing.T) {
-		got, st := run(t, stickyInputs(nil, rooms, nil), sticky(100))
-		if got != "!a:$1,$2,$3 !b:$4 !d:$6" || st != "!a=live !b=live !c=live !d=live" {
-			t.Errorf("%s | %s", got, st)
-		}
-	})
-	t.Run("the limit pages: rooms left previously at the last row read", func(t *testing.T) {
-		in := stickyInputs(nil, rooms, nil)
-		got, st := run(t, in, sticky(2))
-		if got != "!a:$1,$2" || st != "!a=previously2 !b=previously2 !c=previously2 !d=previously2" {
-			t.Fatalf("%s | %s", got, st)
-		}
-		// The next request, from any pos, carries on from 2.
-		next := stickyInputs(pos(6), rooms, in.New.StickyEvents.All())
-		got, st = run(t, next, sticky(2))
-		if got != "!a:$3 !b:$4" || st != "!a=previously4 !b=previously4 !c=previously4 !d=previously4" {
-			t.Fatalf("second: %s | %s", got, st)
-		}
-		last := stickyInputs(pos(6), rooms, next.New.StickyEvents.All())
-		got, st = run(t, last, sticky(2))
-		if got != "!d:$6" || st != "!a=live !b=live !c=live !d=live" {
-			t.Errorf("third: %s | %s", got, st)
-		}
-	})
-	t.Run("limit 0 reads nothing; initial rooms resume from the start", func(t *testing.T) {
-		got, st := run(t, stickyInputs(nil, rooms, nil), sticky(0))
-		if got != "" || st != "!a=previously0 !b=previously0 !c=previously0 !d=previously0" {
-			t.Errorf("%s | %s", got, st)
-		}
-	})
 	live := map[string]slidingstore.HaveSent{"!a": slidingstore.Live(), "!b": slidingstore.Live(),
 		"!c": slidingstore.Live(), "!d": slidingstore.Live()}
-	t.Run("live rooms read from the request's pos", func(t *testing.T) {
-		got, st := run(t, stickyInputs(pos(3), rooms, live), sticky(100))
-		if got != "!b:$4 !d:$6" || st != "!a=live !b=live !c=live !d=live" {
-			t.Errorf("%s | %s", got, st)
+
+	for name, tc := range map[string]struct {
+		room    string
+		initial bool
+		from    *int64
+		prev    map[string]slidingstore.HaveSent
+		limit   int
+		want    string
+	}{
+		"initial: every unexpired event":       {"!a", true, nil, nil, 100, "$1,$2,$3 | live"},
+		"expired rows are not read":            {"!c", true, nil, nil, 100, " | live"},
+		"the limit is per room":                {"!a", true, nil, nil, 2, "$1,$2 | previously2"},
+		"another room has its own limit":       {"!b", true, nil, nil, 2, "$4 | live"},
+		"capped at 100":                        {"!a", true, nil, nil, 1000, "$1,$2,$3 | live"},
+		"live reads from the request's pos":    {"!a", false, pos(2), live, 100, "$3 | live"},
+		"a room sent from scratch starts over": {"!a", true, pos(3), live, 100, "$1,$2,$3 | live"},
+		"never sent starts over":               {"!a", false, pos(3), nil, 100, "$1,$2,$3 | live"},
+		"previously resumes from its position": {"!a", false, pos(3),
+			map[string]slidingstore.HaveSent{"!a": slidingstore.Previously("2")}, 100, "$3 | live"},
+		"previously, limited again": {"!a", false, pos(6),
+			map[string]slidingstore.HaveSent{"!a": slidingstore.Previously("1")}, 1, "$2 | previously2"},
+	} {
+		if got := read(t, d, tc.room, tc.initial, tc.from, tc.prev, tc.limit); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
-	})
-	t.Run("a newly joined room starts over", func(t *testing.T) {
-		in := stickyInputs(pos(3), rooms, live)
-		in.NewlyJoined = map[string]bool{"!a": true}
-		if got, _ := run(t, in, sticky(100)); got != "!a:$1,$2,$3 !b:$4 !d:$6" {
-			t.Errorf("%s", got)
-		}
-	})
-	t.Run("a room sent from scratch starts over", func(t *testing.T) {
-		in := stickyInputs(pos(3), rooms, live)
-		in.Rooms = map[string]*RoomResult{"!a": {Initial: true}}
-		if got, _ := run(t, in, sticky(100)); got != "!a:$1,$2,$3 !b:$4 !d:$6" {
-			t.Errorf("%s", got)
-		}
-	})
+	}
 }
 
-// _record_sticky_events_in_out_of_scope_rooms: a live room outside the
-// scope that gained sticky rows (expired ones too) goes previously at the
-// pos, so it is caught up when it comes back; also with the extension off.
+// _record_sticky_events_in_out_of_scope_rooms: a live room the request did
+// not fetch sticky events for that gained sticky rows (expired ones too)
+// goes previously at the pos, so it is caught up when it comes back; also
+// with the extension off. The rooms fetched (RoomResult.Sticky set) are
+// the in-scope ones.
 func TestStickyOutOfScope(t *testing.T) {
 	d := Deps{Store: stickyStore(t), MSC4354Enabled: true}
 	ctx := context.Background()
@@ -209,11 +195,11 @@ func TestStickyOutOfScope(t *testing.T) {
 		"!c": slidingstore.Live(), "!d": slidingstore.Previously("1")}
 
 	in := stickyInputs(pos(3), []string{"!a"}, live)
-	if _, err := stickyEventsExtension(ctx, d, in, sticky(100)); err != nil {
-		t.Fatal(err)
+	in.Rooms = map[string]*RoomResult{"!a": {Sticky: &StickyRoom{}}}
+	if v, err := stickyEventsExtension(ctx, d, in, sticky(100)); err != nil || v != nil {
+		t.Fatal(v, err)
 	}
-	// !a in scope (nothing after 3); !b and !c had rows in (3, 6]; !d keeps
-	// its own position.
+	// !a in scope; !b and !c had rows in (3, 6]; !d keeps its own position.
 	if st := statuses(in); st != "!a=live !b=previously3 !c=previously3 !d=previously1" {
 		t.Errorf("in scope !a: %s", st)
 	}
@@ -228,10 +214,8 @@ func TestStickyOutOfScope(t *testing.T) {
 	}
 
 	// Back in scope, !b is read from 3.
-	back := stickyInputs(pos(6), []string{"!b"}, off.New.StickyEvents.All())
-	got, err := selectStickyEvents(ctx, d, back, sticky(100), map[string]bool{"!b": true})
-	if err != nil || ids(got) != "!b:$4" {
-		t.Errorf("back in scope: %s %v", ids(got), err)
+	if got := read(t, d, "!b", false, pos(6), off.New.StickyEvents.All(), 100); got != "$4 | live" {
+		t.Errorf("back in scope: %s", got)
 	}
 
 	if _, err := stickyEventsExtension(ctx, d, stickyInputs(nil, nil, nil), nil); err != nil {

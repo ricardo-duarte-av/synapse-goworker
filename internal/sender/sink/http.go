@@ -250,6 +250,12 @@ func (h *HTTP) attempt(ctx context.Context, req *txn.Request) (Result, bool, err
 	}
 	started := time.Now()
 	resp, err := h.client.Do(httpReq)
+	if err != nil && Denied(err) {
+		// Refused before anything was sent (FederationDeniedError): trying
+		// again cannot help.
+		h.observed("denied", started)
+		return Result{}, false, fmt.Errorf("sink: %s: %w", req.Destination, err)
+	}
 	if err != nil {
 		h.observed("error", started)
 		// A connection failure is worth retrying: the remote may be
@@ -383,6 +389,12 @@ type RateLimitedError interface {
 	// RetryAfter is how long the remote asked for, or zero if it gave no hint.
 	RetryAfter() time.Duration
 }
+
+// Denied reports a send refused before anything was sent, as Synapse's
+// FederationDeniedError: a destination whose name _parse_destination_strict
+// refuses (v1.167). Synapse's per-destination queue logs it and neither
+// backs the destination off nor drops what is queued for it.
+func Denied(err error) bool { return errors.Is(err, fedclient.ErrDenied) }
 
 // IsRateLimited reports whether err is a remote asking us to slow down, and how
 // long it asked for.

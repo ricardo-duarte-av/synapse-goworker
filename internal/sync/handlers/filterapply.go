@@ -35,6 +35,8 @@ const maxTimelineRepeats = 5
 //   - `sinceKey` is the lower bound of the walk, nil on an initial sync. Its
 //     presence also chooses the ordering: stream for updates, topological for
 //     history.
+//   - `initialSync` is Synapse's since_token being None: the window, if any,
+//     is an out-of-band leave, and the room's history goes before it.
 //   - `potential` is the window of events the caller already loaded, with
 //     `hasPotential` distinguishing "loaded, and there were none" from "not
 //     loaded at all". That distinction decides `limited` and cannot be
@@ -56,7 +58,7 @@ const maxTimelineRepeats = 5
 // there was.
 func loadFilteredRecents(ctx context.Context, d Deps, room store.RoomForUser, userID string,
 	now, upto streamtoken.Token, sinceKey *streamtoken.RoomKey,
-	potential []store.TimelineEvent, hasPotential, newlyJoined bool,
+	potential []store.TimelineEvent, hasPotential, newlyJoined, initialSync bool,
 	timeNow int64, f *filter.Collection, gaps *gapSet) (
 	[]store.TimelineEvent, []string, streamtoken.Token, bool, error) {
 
@@ -64,8 +66,11 @@ func loadFilteredRecents(ctx context.Context, d Deps, room store.RoomForUser, us
 
 	// Not loaded at all means there is nothing to be sure about; a newly
 	// joined room is limited by definition, because the client has none of its
-	// history. Otherwise: did the window hold more than we may return?
-	limited := !hasPotential || newlyJoined || timelineLimit < len(potential)
+	// history, and so, since v1.167 (#20453), is any room of an initial sync
+	// (since_token None): there the window is only ever an out-of-band leave,
+	// which goes after the room's history. Otherwise: did the window hold
+	// more than we may return?
+	limited := !hasPotential || newlyJoined || initialSync || timelineLimit < len(potential)
 
 	// A hole in the room's history changes the question. The events after the
 	// gap are not a continuation of the ones before it, so Synapse throws away
@@ -82,8 +87,13 @@ func loadFilteredRecents(ctx context.Context, d Deps, room store.RoomForUser, us
 		return nil, nil, upto, false, err
 	}
 	if gap {
-		potential, hasPotential = nil, false
-		upto = now
+		// On an initial sync the window is an out-of-band leave, which
+		// pagination cannot find, so it is kept and paginated back from
+		// (v1.167).
+		if !initialSync || !hasPotential {
+			potential, hasPotential = nil, false
+			upto = now
+		}
 		limited = true
 		if sinceKey != nil {
 			gapKey := streamtoken.Live(gapStream)

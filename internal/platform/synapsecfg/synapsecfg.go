@@ -167,6 +167,11 @@ type Config struct {
 	// (default false): a profile field may then be set to null.
 	IncludeProfileUpdatesInSync bool
 
+	// PreventRoomEncryptionSetup is prevent_room_encryption_setup (v1.167,
+	// undocumented, default false): local users may not send
+	// m.room.encryption events (events/validator.py).
+	PreventRoomEncryptionSetup bool
+
 	// UserAgentSuffix is user_agent_suffix: Synapse appends it, after a
 	// space, to the User-Agent of every HTTP client but the federation
 	// client's (http/client.py BaseHttpClient). "" when unset.
@@ -245,6 +250,7 @@ type raw struct {
 
 	RedactionAllowedPeriod      any    `yaml:"redaction_allowed_period"`
 	IncludeProfileUpdatesInSync bool   `yaml:"include_profile_updates_in_sync"`
+	PreventRoomEncryptionSetup  any    `yaml:"prevent_room_encryption_setup"`
 	UserAgentSuffix             string `yaml:"user_agent_suffix"`
 
 	InstanceMap map[string]struct {
@@ -361,7 +367,7 @@ func parse(b []byte, path string) (*Config, error) {
 
 	cfg := &Config{Path: path, ServerName: r.ServerName, signingKey: r.SigningKey, signingKeyPath: r.SigningKeyPath,
 		RedactionAllowedPeriod: r.RedactionAllowedPeriod != nil, IncludeProfileUpdatesInSync: r.IncludeProfileUpdatesInSync,
-		UserAgentSuffix: r.UserAgentSuffix}
+		UserAgentSuffix: r.UserAgentSuffix, PreventRoomEncryptionSetup: truthy(r.PreventRoomEncryptionSetup)}
 
 	var err error
 	if cfg.InstanceMap, err = instanceMap(r); err != nil {

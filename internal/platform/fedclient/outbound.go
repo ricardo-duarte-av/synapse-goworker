@@ -101,6 +101,12 @@ type Restricted struct {
 }
 
 func (t *Restricted) RoundTrip(req *http.Request) (*http.Response, error) {
+	// _send_request's first check, before the whitelist and the backoff
+	// (v1.167, #20560): every client passes through here.
+	if req.URL.Scheme == "matrix-federation" && !ValidDestination(req.URL.Host) {
+		closeBody(req)
+		return nil, fmt.Errorf("fedclient: %w: invalid destination: %s", ErrDenied, req.URL.Host)
+	}
 	o := currentOutbound()
 	if o.Direct || req.URL.Scheme != "matrix-federation" {
 		return t.Direct.RoundTrip(req)

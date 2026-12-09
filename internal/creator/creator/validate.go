@@ -3,6 +3,7 @@ package creator
 import (
 	"context"
 	"math"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -93,7 +94,8 @@ func validateBuilder(in *input, content gjson.Result, room string) *stop {
 func typeLabel(typ string) string { return strings.TrimPrefix(typ, "m.room.") }
 
 // validateNew is validate_new past validate_builder: canonical JSON, the
-// checks of aliases, retention, server ACL and power levels events, and
+// checks of aliases, retention, server ACL, power levels and encryption
+// events, and
 // m.mentions.
 func (c *Creator) validateNew(in *input, raw []byte, content gjson.Result) *stop {
 	// builder.build first: make_event_from_dict encodes the event (an
@@ -128,6 +130,12 @@ func (c *Creator) validateNew(in *input, raw []byte, content gjson.Result) *stop
 		}
 		if e := bestMatch(errs); e != nil {
 			return schemaRefusal("invalid_power_levels", e).stop()
+		}
+	case "m.room.encryption":
+		// v1.167 (#20558): state or not, whatever the content.
+		if c.o.PreventRoomEncryptionSetup {
+			return (&refusal{reason: "encryption_prevented", status: http.StatusForbidden, errcode: "M_FORBIDDEN",
+				msg: "Enabling end-to-end encryption is not allowed on this homeserver"}).stop()
 		}
 	}
 	// `if "m.mentions" in event.content`: present, null included.

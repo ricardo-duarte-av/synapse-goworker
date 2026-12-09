@@ -201,6 +201,9 @@ type Options struct {
 	// IncludeProfileUpdatesInSync is homeserver.yaml's: without it a null
 	// profile field is refused (v1.164).
 	IncludeProfileUpdatesInSync bool
+	// PreventRoomEncryptionSetup is homeserver.yaml's (v1.167): an
+	// m.room.encryption event is refused with 403.
+	PreventRoomEncryptionSetup bool
 	// Delayed is delayed events' settings.
 	Delayed synapsecfg.Delayed
 	// Policy asks rooms' policy servers to sign events (MSC4284); nil
